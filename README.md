@@ -76,7 +76,7 @@ command contracts, permission rules and history coverage limits.
 
 ## Install
 
-Python **3.11–3.14** is tested. `kajenn>=0.4.1` is installed as a dependency.
+Python **3.11–3.14** is tested. `kajenn>=0.10.1` is installed as a dependency.
 Bot versions and releases are independent from the server.
 
 Install the published 0.2.0b1 beta in a virtual environment. For the pending

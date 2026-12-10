@@ -24,8 +24,7 @@ from pathlib import Path
 import secrets
 
 import uvicorn
-from genro_routes import route
-from kajenn import AsgiServer, RoutedApplication
+from kajenn import AsgiServer, AuthApplicationBase
 from kajenn.exceptions import HTTPUnauthorized
 from kajenn.response import Response
 
@@ -34,19 +33,20 @@ from examples.whatsapp_account.connection import _Connection
 from examples.whatsapp_account.transcription import _LocalTranscriber
 
 
-class _Identity(RoutedApplication):
+class _Identity(AuthApplicationBase):
     def __init__(self, *, token_path, **kwargs):
         self.token = Path(token_path).read_text().strip()
         if not self.token:
             raise ValueError("An authentication token is required")
         super().__init__(**kwargs)
 
-    @route()
-    def check(self, credential: str = "", channel: str = "") -> dict:
+    def verify_credential(self, credential: str) -> dict:
         if not hmac.compare_digest(credential, f"Bearer {self.token}"):
             raise HTTPUnauthorized("Invalid account credential")
-        return {"identity": "local-owner", "tags": ["whatsapp_account_read", "whatsapp_account_write",
-                                                   "whatsapp_account_manage", "admin"], "data": {}}
+        return {"identity": "local-owner", "group": None,
+                "tags": ["whatsapp_account_read", "whatsapp_account_write",
+                         "whatsapp_account_manage", "admin"],
+                "data": {}, "valid_until": None}
 
     async def __call__(self, scope, receive, send):
         if scope.get("kajenn.kbus"):
@@ -69,7 +69,7 @@ class _Server:
         mounts = []
         used = set()
         for code, path in accounts.items():
-            if not isinstance(code, str) or not re.fullmatch(r"[a-z][a-z0-9_]{0,31}", code) or code == "identity":
+            if not isinstance(code, str) or not re.fullmatch(r"[a-z][a-z0-9_]{0,31}", code):
                 raise ValueError("Invalid or reserved account mount name")
             if not isinstance(path, str) or not Path(path).is_absolute():
                 raise ValueError("Account session directories must be absolute paths")
@@ -98,12 +98,10 @@ class _Server:
         (directory / "site").mkdir(mode=0o700, exist_ok=True)
         server = AsgiServer(
             applications=[
-                (_Identity, {"code": "identity", "token_path": str(token_path)}),
+                (_Identity, {"token_path": str(token_path)}),
                 *self.account_mounts(),
             ],
             storage=[{"name": "site", "protocol": "local", "base_path": str(directory / "site")}],
-            channels={name: {"authentication_route": "/identity/check"}
-                      for name in ("rest", "mcp")},
         )
         uvicorn.run(server, host="127.0.0.1", port=self.arguments.port, access_log=False)
 

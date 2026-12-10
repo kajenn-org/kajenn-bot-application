@@ -63,9 +63,9 @@ from telethon import TelegramClient, errors, events, functions, types, utils
 from telethon.sessions import StringSession
 
 from kajenn.application import ApplicationGrammar
-from kajenn.applications.mcp import McpOpenApiApplication
 from kajenn.exceptions import HTTPBadRequest, HTTPException, HTTPForbidden
 from kajenn.response import Response
+from kajenn.routed_application import RoutedApplication
 from .transcription import _LocalTranscriber
 from .account_store import _AccountStore, _index_store, _member_store
 from .account_journal import _AccountJournal
@@ -163,7 +163,7 @@ class _AccountGrammar(ApplicationGrammar):
         """
 
 
-class TelegramAccountApplication(McpOpenApiApplication):
+class TelegramAccountApplication(RoutedApplication):
     """Own personal Telegram sessions with policy-checked REST/MCP operations."""
 
     grammar = _AccountGrammar
@@ -207,9 +207,8 @@ class TelegramAccountApplication(McpOpenApiApplication):
         self.scope_context = ContextVar("telegram_account_scope", default=None)
         self.member_context = ContextVar("telegram_account_member", default=None)
         self.operations = _AccountOperations(self)
-        kwargs.setdefault("mcp_name_segment", "_mcp")
-        kwargs.setdefault("api_name", "_account")
-        super().__init__(routing_class=self.operations, **kwargs)
+        super().__init__(**kwargs)
+        self.route.add_branches({"name": "_account", "instance": self.operations})
         self.route.router_at_path("_meta").auth.configure(rule="admin|telegram_account")
 
     def _setting(self, name):
@@ -323,7 +322,7 @@ class TelegramAccountApplication(McpOpenApiApplication):
 
     async def __call__(self, scope, receive, send):
         segment = scope["path"].strip("/").partition("/")[0]
-        if segment in (self.api_name, "_admin", "_self") and scope.get("method") != "POST":
+        if segment in ("_account", "_admin", "_self") and scope.get("method") != "POST":
             await Response("Method Not Allowed", status_code=405, headers={"Allow": "POST"})(
                 scope, receive, send
             )
