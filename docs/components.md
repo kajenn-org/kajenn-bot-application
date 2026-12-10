@@ -25,7 +25,7 @@ token or a WhatsApp Business credential.
 | Receive | Bot webhook | Verified business webhook | Connected MTProto client | Connected linked device |
 | Local sending | Send-only application with the same bot token | Send-only application with business credentials | Call the application owning the session | Call the application owning the linked device |
 | REST operations | `/<mount>/_admin/<operation>` | `/<mount>/_admin/<operation>` | `/<mount>/_account/<operation>`; policy/revocation under `_admin` | `/<mount>/_account/<operation>` |
-| MCP endpoint | `/<mount>/_mcp` | `/<mount>/_mcp` | `/<mount>/_mcp` | `/<mount>/_mcp` |
+| MCP endpoint | `/<mount>/_meta/mcp` | `/<mount>/_meta/mcp` | `/<mount>/_meta/mcp` | `/<mount>/_meta/mcp` |
 | Remote access control | Server `admin` avatar role | Server `admin` avatar role | Avatar roles plus operation/chat policy | Read/write/manage/admin avatar roles plus operation/chat policy |
 | Persistence | One persistence route per application | One persistence route per application | Encrypted session and journal files | Private SQLite files, unencrypted at rest |
 | History | No general group-history API | No general personal-chat archive | Bounded provider history reads | Locally observed/synchronized subset; history requests are not a completeness guarantee |

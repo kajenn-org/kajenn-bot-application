@@ -28,6 +28,7 @@ from kajenn_bot_application.whatsapp import WhatsAppBotApplication
 from examples.whatsapp_bot import DemoBot
 from examples.whatsapp_bot.config import DemoRegistry
 from tests.storage_support import site_mounts
+from tests.lifecycle_support import start_application
 from genro_routes import route
 
 
@@ -77,7 +78,7 @@ class Harness:
         self.app = self.server.applications["whatsapp"]
 
     async def start(self, **config):
-        await self.app.on_startup()
+        await start_application(self.app)
         for code, number in (("alpha", "1001"), ("beta", "1002")):
             await self.app.register_bot(
                 code=code,

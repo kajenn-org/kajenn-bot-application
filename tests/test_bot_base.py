@@ -20,6 +20,7 @@ from datetime import datetime, timedelta, timezone
 from kajenn_bot_application.bot import BotBaseApplication
 from kajenn_bot_application.telegram import TelegramBotApplication
 from tests.telegram.support import register, webhook, drain
+from tests.lifecycle_support import start_application
 
 pytest_plugins = ["tests.telegram.support"]
 
@@ -49,7 +50,7 @@ async def test_base_restores_existing_telegram_records_and_pending_work(setup):
         client=app.client,
     )
     restored.server = server
-    await restored.on_startup()
+    await start_application(restored)
     assert restored.get_bot_registration("alpha") == record
     assert (await restored.get_conversation("alpha", conversation["id"]))["context"] == {"pr": 39}
     assert (await restored.get_reminder(reminder))["delivery_state"] == "pending"

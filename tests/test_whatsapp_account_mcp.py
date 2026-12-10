@@ -21,25 +21,24 @@ from unittest.mock import AsyncMock
 
 import httpx
 import pytest
-from genro_routes import route
-from kajenn import AsgiServer, RoutedApplication
+from kajenn import AsgiServer, AuthApplicationBase
 from kajenn.exceptions import HTTPException, HTTPBadRequest, HTTPUnauthorized, HTTPForbidden
 
 from examples.whatsapp_account.application import WhatsAppAccountApplication
 from examples.whatsapp_account.directory import _Directory
 from examples.whatsapp_account.outbox import _Outbox
 from tests.storage_support import site_mounts
+from tests.lifecycle_support import announce_ready, start_application
 
 
-class Identity(RoutedApplication):
-    @route()
-    def check(self, credential: str = "", channel: str = "") -> dict:
+class Identity(AuthApplicationBase):
+    def verify_credential(self, credential: str) -> dict:
         if credential not in ("Bearer owner", "Bearer reader", "Bearer readonly"):
             raise HTTPUnauthorized("Invalid credential")
         tags = (["whatsapp_account_read", "whatsapp_account_write", "whatsapp_account_manage", "admin"]
                 if credential == "Bearer owner" else
                 ["whatsapp_account_read"] if credential == "Bearer readonly" else [])
-        return {"identity": credential, "tags": tags, "data": {}}
+        return {"identity": credential, "group": None, "tags": tags, "data": {}, "valid_until": None}
 
 
 class FakeConnection:
@@ -67,15 +66,15 @@ class FakeConnection:
 async def account(tmp_path):
     connection = FakeConnection(tmp_path / "directory.db")
     server = AsgiServer(
-        applications=[(Identity, {"code": "identity"}),
+        applications=[Identity,
                       (WhatsAppAccountApplication,
                        {"code": "whatsapp", "connection_factory": lambda: connection,
                         "policy": {"operations": ["*"], "chats": {"*": ["read", "write", "admin"]}}})],
         storage=site_mounts(tmp_path),
-        channels={name: {"authentication_route": "/identity/check"} for name in ("mcp", "rest")},
     )
     app = server.applications["whatsapp"]
-    await app.on_startup()
+    await announce_ready(server)
+    await start_application(app)
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server),
                                 base_url="https://test") as http:
         yield app, connection, http
@@ -87,19 +86,19 @@ class Calls:
         self.http = http
 
     async def call(self, name, arguments=None, token="owner"):
-        return await self.http.post("/whatsapp/_mcp", headers={"Authorization": f"Bearer {token}"},
+        return await self.http.post("/whatsapp/_meta/mcp", headers={"Authorization": f"Bearer {token}"},
             json={"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-                  "params": {"name": name, "arguments": arguments or {}}})
+                  "params": {"name": f"_account.{name}", "arguments": arguments or {}}})
 
     async def tools(self, token):
-        return await self.http.post("/whatsapp/_mcp", headers={"Authorization": f"Bearer {token}"},
+        return await self.http.post("/whatsapp/_meta/mcp", headers={"Authorization": f"Bearer {token}"},
             json={"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})
 
 
 async def test_mcp_discovery_filters_avatar_and_hides_pairing(account):
     app, connection, http = account
     calls = Calls(http)
-    names = {t["name"] for t in (await calls.tools("owner")).json()["result"]["tools"]}
+    names = {t["name"].removeprefix("_account.") for t in (await calls.tools("owner")).json()["result"]["tools"]}
     assert names == {"transcribe_message", "decide_group_requests", "link_community_groups", "get_community_groups", "get_channels", "vote_poll", "respond_group_event", "get_poll_results", "get_events", "schedule_message", "get_outbox", "decide_message", "revoke_message", "delete_message", "get_channel_messages", "react_channel_message", "create_poll", "create_group_event", "create_community", "deactivate_community", "get_group_requests", "get_status", "get_sync_status", "get_contacts", "get_chats", "get_chat",
                      "get_messages", "get_message_status", "get_unread", "search_messages",
                      "send_text", "reply_message", "react_message", "send_media", "download_media",
@@ -180,7 +179,7 @@ async def test_invalid_queries_are_rejected(account, arguments):
 async def test_readonly_avatar_cannot_discover_or_execute_writes_and_policy(account):
     app, connection, http = account
     calls = Calls(http)
-    names = {t["name"] for t in (await calls.tools("readonly")).json()["result"]["tools"]}
+    names = {t["name"].removeprefix("_account.") for t in (await calls.tools("readonly")).json()["result"]["tools"]}
     assert "get_contacts" in names
     assert not names & {"send_text", "set_policy", "get_audit_log", "create_group"}
     for name, args in [("send_text", {"chat_id": "11@s.whatsapp.net", "text": "secret"}),

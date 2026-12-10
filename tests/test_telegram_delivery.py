@@ -27,6 +27,7 @@ from kajenn import AsgiServer
 from kajenn_bot_application.telegram import TelegramBotApplication
 from tests.storage_support import site_mounts
 from tests.telegram.support import TelegramAPI
+from tests.lifecycle_support import start_application
 
 
 async def test_poll_and_reminder_restore_with_real_storage(tmp_path):
@@ -49,7 +50,7 @@ async def test_poll_and_reminder_restore_with_real_storage(tmp_path):
             applications=applications, storage=site_mounts(tmp_path), storage_key=storage_key
         )
         app = server.applications["telegram"]
-        await app.on_startup()
+        await start_application(app)
         await app.register_bot(code="alpha", bot_class=DemoBot, token="1:secret")
         await app.send_poll("alpha", -42, "Ship?", ["Yes", "No"], is_anonymous=False)
         await app.delivery.receive_poll(
@@ -70,7 +71,7 @@ async def test_poll_and_reminder_restore_with_real_storage(tmp_path):
             applications=applications, storage=site_mounts(tmp_path), storage_key=storage_key
         )
         restored = fresh.applications["telegram"]
-        await restored.on_startup()
+        await start_application(restored)
         poll = await restored.get_poll("alpha", "poll-1")
         assert poll["answers"]["user:42"]["option_ids"] == [0]
         files = list((tmp_path / "telegram_registry" / "telegram" / "polls" / "alpha").iterdir())
@@ -108,7 +109,7 @@ async def test_multiple_apps_have_distinct_reminder_tasks(tmp_path):
         )
         for code in ("one", "two"):
             app = server.applications[code]
-            await app.on_startup()
+            await start_application(app)
             await app.register_bot(code="alpha", bot_class=DemoBot, token="1:secret")
             await app.schedule_reminder(
                 "alpha", 42, code, when=datetime.now(timezone.utc) + timedelta(days=1)

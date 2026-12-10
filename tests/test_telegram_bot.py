@@ -25,13 +25,14 @@ from kajenn import AsgiServer
 from kajenn_bot_application.telegram import TelegramBotApplication
 from tests.storage_support import site_mounts
 from tests.telegram.support import Registry, drain, register, webhook
+from tests.lifecycle_support import start_application
 
 pytest_plugins = ["tests.telegram.support"]
 
 
 async def test_registered_example_replies_after_webhook_ack(setup):
     server, app, api = setup
-    await app.on_startup()
+    await start_application(app)
     await app.register_bot(
         code="alpha",
         bot_class=DemoBot,
@@ -71,7 +72,7 @@ async def test_local_sender_leaves_central_webhook_and_replies_on_central(setup,
         tasks=False,
     )
     local = local_server.applications["telegram"]
-    await local.on_startup()
+    await start_application(local)
     await register(local)
     await local.send_message("alpha", 42, "You have a new PR")
     assert api.calls[-1] == ("sendMessage", {"chat_id": 42, "text": "You have a new PR"})
@@ -83,7 +84,7 @@ async def test_local_sender_leaves_central_webhook_and_replies_on_central(setup,
         code="telegram", persistence_route="registry/bots", client=central.client
     )
     restored.server = local_server
-    await restored.on_startup()
+    await start_application(restored)
     await restored.send_message("alpha", 42, "Another PR")
     await restored.on_shutdown()
     assert [payload for method, payload in api.calls if method == "setWebhook"] == central_webhook

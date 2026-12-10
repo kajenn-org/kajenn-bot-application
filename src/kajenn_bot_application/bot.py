@@ -19,8 +19,8 @@ activation and sends. Registry records and task identifiers remain provider-owne
 The persistence route is application-wide; provider authentication never supplies
 application authorization. One receiving process owns each registry.
 
-Each provider mounts an administrative RoutingClass at /_admin and exposes the
-same methods through /_mcp using McpOpenApiApplication. Only server administrators
+Each provider attaches an administrative RoutingClass on the branch _admin. The
+same methods answer as MCP tools on _meta/mcp. Only server administrators
 can invoke these operations or view the administrative schema. Administration
 calls application methods directly; registered bot command routers and internal
 task entries are outside this HTTP/MCP surface.
@@ -44,12 +44,12 @@ from genro_builders.contrib.config import ConfigHandler
 from genro_routes import RoutingClass, route
 
 from kajenn.routed_application import RoutedApplication
-from kajenn.applications.mcp import McpOpenApiApplication
 from kajenn.response import Response
 from kajenn.server import BaseServer
 from kajenn.lifespan import FatalBootError
 from kajenn.tasks import new_descriptor
 
+ADMINISTRATION_BRANCH = "_admin"
 BOT_CODE = re.compile(r"[a-zA-Z][a-zA-Z0-9_-]{0,63}")
 
 
@@ -92,7 +92,7 @@ class _BotConfiguration(BuilderBase):
             getattr(node, name)(**attrs)
 
 
-class BotBaseApplication(McpOpenApiApplication):
+class BotBaseApplication(RoutedApplication):
     """Base for concrete messaging applications with class-owned bot grammars."""
 
     provider_name: str
@@ -118,9 +118,10 @@ class BotBaseApplication(McpOpenApiApplication):
         self._ready = asyncio.Event()
         self._conversations = self._make_conversations()
         self._delivery = self._make_delivery()
-        kwargs.setdefault("mcp_name_segment", "_mcp")
-        kwargs.setdefault("api_name", "_admin")
-        super().__init__(routing_class=self._make_administration(), **kwargs)
+        super().__init__(**kwargs)
+        self.route.add_branches(
+            {"name": ADMINISTRATION_BRANCH, "instance": self._make_administration()}
+        )
         getattr(self.route.router_at_path("_meta"), "auth").configure(rule="admin")
         self.route.add_entry(
             self.deliver_reminder, metadata={"task": self.delivery.reminder_task_name}
@@ -137,25 +138,23 @@ class BotBaseApplication(McpOpenApiApplication):
         raise NotImplementedError
 
     def _is_administration_path(self, path: str) -> bool:
-        return path.strip("/").partition("/")[0] in (
-            self.api_name, self.mcp_name_segment, "_meta"
-        )
+        return path.strip("/").partition("/")[0] in (ADMINISTRATION_BRANCH, "_meta")
 
     async def discover(self, scope, **kwargs: Any) -> dict[str, Any]:
-        """Describe administration using the caller filters supplied by kajenn.
+        """Describe only the administration branch, with the caller filters of kajenn.
 
-        Full application discovery preserves the mounted REST path. MCP requests
-        the mounted subtree explicitly and receives its relative tool names.
+        The OpenAPI schema and the MCP tools list read this discovery. Internal
+        task entries stay out of both.
         """
         if kwargs.get("basepath"):
             return await super().discover(scope, **kwargs)
-        kwargs["basepath"] = self.api_name
+        kwargs["basepath"] = ADMINISTRATION_BRANCH
         nodes = await super().discover(scope, **kwargs)
-        return {"routers": {self.api_name: nodes}}
+        return {"routers": {ADMINISTRATION_BRANCH: nodes}}
 
     async def __call__(self, scope, receive, send) -> None:
         """Delegate administration to REST/MCP without exposing internal task routes."""
-        if scope["path"].strip("/").partition("/")[0] == self.api_name:
+        if scope["path"].strip("/").partition("/")[0] == ADMINISTRATION_BRANCH:
             if scope.get("method") != "POST":
                 await Response("Method Not Allowed", status_code=405,
                                headers={"Allow": "POST"})(scope, receive, send)
@@ -245,7 +244,7 @@ class BotBaseApplication(McpOpenApiApplication):
             raise LookupError(f"persistence application not found: {mount}")
         if not isinstance(app, RoutedApplication):
             raise TypeError("persistence application must be a RoutedApplication")
-        node = app.route.node(path)
+        node = app.route.node(path, channel_channel=app.http_channel)
         return await self._call(node, operation=operation, application=self.code, record=record)
 
     def _build_bot(self, record: dict[str, Any]) -> RoutingClass:

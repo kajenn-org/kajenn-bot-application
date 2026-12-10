@@ -23,6 +23,7 @@ import pytest
 
 from tests.telegram.support import drain
 from tests.whatsapp.support import Harness
+from tests.lifecycle_support import start_application
 
 pytest_plugins = ["tests.whatsapp.support"]
 
@@ -364,7 +365,7 @@ async def test_restart_restores_windows_conversations_and_overdue_template_remin
     wa.server.tasks.task_store.save(row)
     fresh = Harness(wa.root, storage_key=wa.storage_key)
     try:
-        await fresh.app.on_startup()
+        await start_application(fresh.app)
         assert await fresh.app.delivery.window_open("alpha", "391234")
         assert (await fresh.app.get_conversation("alpha", conversation["id"]))["state"] == "open"
         await fresh.server.tasks.scheduler.tick()
