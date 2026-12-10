@@ -22,9 +22,8 @@ environment so that it runs without one.
 import hmac
 
 from genro_bag.resolvers import EnvResolver
-from genro_routes import route
 
-from kajenn import RoutedApplication
+from kajenn import AuthApplicationBase
 from kajenn.config.templates import CONFIGURATION_TEMPLATES
 from kajenn.exceptions import HTTPUnauthorized
 from kajenn.response import Response
@@ -33,19 +32,20 @@ from kajenn_bot_application import TelegramAccountApplication
 MEMBER_TAG = "SITE_MEMBER"
 
 
-class MemberIdentity(RoutedApplication):
+class MemberIdentity(AuthApplicationBase):
     """Example tokens: each member token gives MEMBER_TAG; the admin token gives admin."""
 
-    @route()
-    def check(self, credential: str = "", channel: str = "") -> dict:
+    def verify_credential(self, credential: str) -> dict:
         admin = self.config("parameters.admin_token", default=None)
         if admin and hmac.compare_digest(credential, f"Bearer {admin}"):
-            return {"identity": "admin", "tags": ["admin"], "data": {}}
+            return {"identity": "admin", "group": None, "tags": ["admin"],
+                    "data": {}, "valid_until": None}
         members = self.config("parameters.member_tokens", default=None) or ""
         for item in members.split(","):
             name, _, token = item.partition(":")
             if name and token and hmac.compare_digest(credential, f"Bearer {token}"):
-                return {"identity": name, "tags": [MEMBER_TAG], "data": {}}
+                return {"identity": name, "group": None, "tags": [MEMBER_TAG],
+                        "data": {}, "valid_until": None}
         raise HTTPUnauthorized("invalid account application credential")
 
     async def __call__(self, scope, receive, send):
@@ -71,14 +71,9 @@ class TelegramMembersConfiguration(CONFIGURATION_TEMPLATES["default"]):
             max_accounts=50,
             policy={"operations": ["get_contacts", "request_message"], "chats": {"*": ["write"]}},
         )
-        identity = apps.application(code="identity", app_class=MemberIdentity)
+        identity = apps.application(code="_auth", app_class=MemberIdentity)
         identity.parameters(
             admin_token=EnvResolver("KAJENN_TELEGRAM_ADMIN_TOKEN"),
             member_tokens=EnvResolver("KAJENN_TELEGRAM_MEMBER_TOKENS"),
         )
-        self.channels_section(cfg)
 
-    def channels_section(self, cfg):
-        channels = cfg.channels()
-        channels.channel(name="rest", authentication_route="/identity/check")
-        channels.channel(name="mcp", authentication_route="/identity/check")

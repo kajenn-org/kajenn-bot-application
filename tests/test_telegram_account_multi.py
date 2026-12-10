@@ -20,14 +20,14 @@ from unittest.mock import patch
 import httpx
 import pytest
 from cryptography.fernet import Fernet, InvalidToken
-from genro_routes import route
-from kajenn import AsgiServer, RoutedApplication
+from kajenn import AsgiServer, AuthApplicationBase
 from kajenn.exceptions import HTTPException, HTTPForbidden, HTTPUnauthorized
 
 from kajenn_bot_application import TelegramAccountApplication
 from kajenn_bot_application.account_store import _AccountStore, _member_store
 from examples.telegram_account_multi.config import TelegramMembersConfiguration
 from tests.account.support import CHAT, OTHER, FakeTelegram
+from tests.lifecycle_support import announce_ready, start_application
 from tests.storage_support import site_mounts
 
 TAGS = {
@@ -41,13 +41,12 @@ CEILING = {"operations": ["send_text", "get_chats", "get_audit_log"],
            "chats": {"*": ["read", "write"], str(OTHER): ["read"]}}
 
 
-class MemberIdentity(RoutedApplication):
-    @route()
-    def check(self, credential: str = "", channel: str = "") -> dict:
+class MemberIdentity(AuthApplicationBase):
+    def verify_credential(self, credential: str) -> dict:
         name = credential.removeprefix("Bearer ")
         if name not in TAGS:
             raise HTTPUnauthorized("invalid credential")
-        return {"identity": name, "tags": TAGS[name], "data": {}}
+        return {"identity": name, "group": None, "tags": TAGS[name], "data": {}, "valid_until": None}
 
 
 def build_server(tmp_path, key, **settings):
@@ -65,10 +64,8 @@ def build_server(tmp_path, key, **settings):
     }
     options.update(settings)
     return AsgiServer(
-        applications=[(MemberIdentity, {"code": "identity"}),
-                      (TelegramAccountApplication, options)],
+        applications=[MemberIdentity, (TelegramAccountApplication, options)],
         storage=site_mounts(tmp_path),
-        channels={name: {"authentication_route": "/identity/check"} for name in ("rest", "mcp")},
         plugins={"openapi": True},
     )
 
@@ -84,14 +81,15 @@ class Member:
 
     async def mcp(self, method, params=None):
         response = await self.http.post(
-            "/telegram/_mcp",
+            "/telegram/_meta/mcp",
             headers={"Authorization": f"Bearer {self.name}"},
             json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params or {}},
         )
         return response.json()
 
     async def tool(self, name, **arguments):
-        return await self.mcp("tools/call", {"name": name, "arguments": arguments})
+        tool = f"_account.{name}"
+        return await self.mcp("tools/call", {"name": tool, "arguments": arguments})
 
     async def login(self):
         assert (await self.rest("_self/start_login", phone="+39123456789")).json() == {
@@ -105,7 +103,8 @@ async def site(tmp_path):
     key = Fernet.generate_key().decode()
     server = build_server(tmp_path, key)
     app = server.applications["telegram"]
-    await app.on_startup()
+    await announce_ready(server)
+    await start_application(app)
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=server), base_url="https://test"
     ) as http:
@@ -116,7 +115,7 @@ async def site(tmp_path):
 async def test_login_is_rest_only_and_limited_to_members(site):
     app, http, key = site
     alice, stranger = Member(http, "alice"), Member(http, "stranger")
-    names = {tool["name"] for tool in (await alice.mcp("tools/list"))["result"]["tools"]}
+    names = {tool["name"].removeprefix("_account.") for tool in (await alice.mcp("tools/list"))["result"]["tools"]}
     assert "send_text" in names
     assert not {"start_login", "complete_login", "set_policy", "revoke_session"} & names
     assert (await stranger.mcp("tools/list"))["result"]["tools"] == []
@@ -130,7 +129,7 @@ async def test_login_is_rest_only_and_limited_to_members(site):
     assert (await alice.rest("_account/get_status")).json()["account"]["id"] == 7
     assert (await http.get("/telegram/_self/get_policy",
                            headers={"Authorization": "Bearer alice"})).status_code == 405
-    schema = (await alice.rest("_meta/schema_json")).json()
+    schema = (await alice.rest("_meta/api/schema_json")).json()
     assert "/_self/start_login" in json.dumps(schema)
     assert key not in json.dumps(schema) and "private-api-hash" not in json.dumps(schema)
 
@@ -263,7 +262,7 @@ async def test_sessions_survive_restart_with_separate_keys(site, tmp_path):
     _, bob_key = _member_store(app.sessions_path, key, "bob")
     with pytest.raises(InvalidToken):
         _AccountStore(alice_path, bob_key).open()
-    await app.on_startup()
+    await start_application(app)
     assert (await alice.rest("_account/get_status")).json()["authorized"] is True
     assert (await bob.rest("_account/send_text", chat_id=CHAT, text="x")).status_code == 200
     assert (await Member(http, "carol").rest(
@@ -274,7 +273,7 @@ async def test_lower_site_ceiling_clears_member_grants(tmp_path):
     key = Fernet.generate_key().decode()
     server = build_server(tmp_path, key)
     app = server.applications["telegram"]
-    await app.on_startup()
+    await start_application(app)
     with app.member("alice"):
         await app.start_login("+39123456789")
         await app.complete_login(code="12345")
@@ -283,7 +282,7 @@ async def test_lower_site_ceiling_clears_member_grants(tmp_path):
     lower = {"operations": ["get_chats"], "chats": {"*": ["read"]}}
     server = build_server(tmp_path, key, policy=lower)
     app = server.applications["telegram"]
-    await app.on_startup()
+    await start_application(app)
     try:
         with app.member("alice"):
             assert app.policy == {"operations": [], "chats": {}}
@@ -299,7 +298,7 @@ async def test_lower_site_ceiling_clears_member_grants(tmp_path):
 async def test_multi_mode_requires_a_member_and_its_settings(tmp_path):
     key = Fernet.generate_key().decode()
     app = build_server(tmp_path, key).applications["telegram"]
-    await app.on_startup()
+    await start_application(app)
     try:
         with pytest.raises(HTTPForbidden):
             await app.get_status()
@@ -313,7 +312,7 @@ async def test_multi_mode_requires_a_member_and_its_settings(tmp_path):
                      {"mode": "other"}):
         app = build_server(tmp_path, key, **settings).applications["telegram"]
         with pytest.raises(ValueError):
-            await app.on_startup()
+            await start_application(app)
 
 
 async def test_example_grammar_configures_the_multi_account_mode(tmp_path, monkeypatch):
@@ -327,9 +326,10 @@ async def test_example_grammar_configures_the_multi_account_mode(tmp_path, monke
     }.items():
         monkeypatch.setenv(name, value)
     server = AsgiServer(config=TelegramMembersConfiguration, storage=site_mounts(tmp_path))
+    await announce_ready(server)
     app = server.applications["telegram"]
     with patch.object(app, "_factory", FakeTelegram):
-        await app.on_startup()
+        await start_application(app)
         try:
             async with httpx.AsyncClient(
                 transport=httpx.ASGITransport(app=server), base_url="https://test"

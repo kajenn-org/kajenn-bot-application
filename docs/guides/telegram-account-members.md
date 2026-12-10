@@ -62,7 +62,7 @@ member in the authentication store.
 
 | Surface | URL | Required tag |
 |---|---|---|
-| Operational MCP | `/telegram/_mcp` | member tag |
+| Operational MCP | `/telegram/_meta/mcp` | member tag |
 | Operational REST | `/telegram/_account/<operation>` | member tag |
 | Own login | `/telegram/_self/start_login`, `/telegram/_self/complete_login` | member tag |
 | Own policy | `/telegram/_self/get_policy`, `/telegram/_self/set_policy` | member tag |
@@ -71,7 +71,7 @@ member in the authentication store.
 | Member policy | `/telegram/_admin/get_policy`, `/telegram/_admin/set_policy` (with `identity`) | `admin` |
 | Member revocation | `/telegram/_admin/revoke_session` (with `identity`) | `admin` |
 | Member audit | `/telegram/_admin/get_audit_log` (with `identity`) | `admin` |
-| OpenAPI/Swagger | `/telegram/_meta/schema_json`, `/telegram/_meta/docs` | `admin` or member tag |
+| OpenAPI/Swagger | `/telegram/_meta/api/schema_json`, `/telegram/_meta/api/docs` | `admin` or member tag |
 
 All `_account`, `_self` and `_admin` routes accept POST only. The identity of a
 member is the identity of the authenticated caller. An administrator without
@@ -130,5 +130,5 @@ member. Operations of one member do not wait for operations of another member.
 Each member registers the endpoint once with their own credential:
 
 ```bash
-claude mcp add -s user --transport http telegram https://<site>/telegram/_mcp
+claude mcp add -s user --transport http telegram https://<site>/telegram/_meta/mcp
 ```
