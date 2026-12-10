@@ -26,6 +26,7 @@ from kajenn import AsgiServer
 from kajenn_bot_application.telegram import TelegramBotApplication
 from tests.storage_support import site_mounts
 from tests.telegram.support import TelegramAPI, drain, webhook
+from tests.lifecycle_support import start_application
 
 
 async def test_admission_webhook_with_encrypted_filesystem_and_restart(tmp_path):
@@ -49,7 +50,7 @@ async def test_admission_webhook_with_encrypted_filesystem_and_restart(tmp_path)
             storage_key=storage_key,
         )
         app = server.applications["telegram"]
-        await app.on_startup()
+        await start_application(app)
         await app.register_bot(
             code="alpha",
             bot_class=DemoBot,
@@ -118,7 +119,7 @@ async def test_admission_webhook_with_encrypted_filesystem_and_restart(tmp_path)
             storage_key=storage_key,
         )
         restored = fresh_server.applications["telegram"]
-        await restored.on_startup()
+        await start_application(restored)
         assert (
             await webhook(
                 fresh_server,

@@ -23,9 +23,9 @@ import re
 import time
 from contextvars import ContextVar
 
-from kajenn.applications.mcp import McpOpenApiApplication
 from kajenn.exceptions import HTTPBadRequest, HTTPException, HTTPForbidden
 from kajenn.lifespan import FatalBootError
+from kajenn.routed_application import RoutedApplication
 
 from examples.whatsapp_account.outbox import _Outbox
 from examples.whatsapp_account.commands import _ExtendedCommands
@@ -35,7 +35,7 @@ from examples.whatsapp_account.routes import _Operations
 MEDIA_LIMIT = 5 * 1024 * 1024
 
 
-class WhatsAppAccountApplication(_ExtendedCommands, McpOpenApiApplication):
+class WhatsAppAccountApplication(_ExtendedCommands, RoutedApplication):
     def __init__(self, *, connection_factory, policy=None, transcriber=None, **kwargs):
         self.connection = connection_factory()
         self.initial_policy = policy
@@ -44,9 +44,8 @@ class WhatsAppAccountApplication(_ExtendedCommands, McpOpenApiApplication):
         self.outbox = None
         self.lock = asyncio.Lock()
         self.scope_context = ContextVar("whatsapp_account_scope", default=None)
-        kwargs.setdefault("mcp_name_segment", "_mcp")
-        kwargs.setdefault("api_name", "_account")
-        super().__init__(routing_class=_Operations(self), **kwargs)
+        super().__init__(**kwargs)
+        self.route.add_branches({"name": "_account", "instance": _Operations(self)})
         self.route.router_at_path("_meta").auth.configure(
             rule="whatsapp_account_read|whatsapp_account_write|whatsapp_account_manage|admin")
 

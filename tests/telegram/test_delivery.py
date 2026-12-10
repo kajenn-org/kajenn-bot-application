@@ -23,6 +23,7 @@ import httpx
 import pytest
 
 from tests.telegram.support import drain, register, webhook
+from tests.lifecycle_support import start_application
 
 pytest_plugins = ["tests.telegram.support"]
 
@@ -143,7 +144,7 @@ async def test_reminder_survives_registration_restore_and_is_sent_once(setup):
     row = server.tasks.task_store.get(code)
     assert row["next_run_ts"] == pytest.approx(when.timestamp())
     assert "secret" not in json.dumps(row)
-    await app.on_startup()
+    await start_application(app)
     assert row["task_name"] in server.tasks.scheduler.scan()
     row["next_run_ts"] = time.time() - 1
     server.tasks.task_store.save(row)

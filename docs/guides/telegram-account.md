@@ -22,7 +22,7 @@ To use the enrollment and configuration examples below, clone the repository,
 use the current source checkout for the expanded commands, and install it with
 `python -m pip install .`. Tag `v0.2.0b1` contains the original command set.
 The examples are included in the source checkout, not the installed wheel.
-The package includes Telethon, cryptography and filelock; kajenn 0.4.1 or newer
+The package includes Telethon, cryptography and filelock; kajenn 0.10.1 or newer
 provides authenticated REST/MCP discovery. There is no webhook or polling loop:
 the application maintains an MTProto connection for requested operations.
 
@@ -98,7 +98,8 @@ unauthorized response invalidates the stored authorization.
 
 ## Authentication and administration
 
-Configure the host server's authentication routes for both `rest` and `mcp`.
+The host server authenticates through its `_auth` application. The example
+mounts a subclass of `AuthApplicationBase` that overrides `verify_credential`.
 The example has two credentials: the operator receives `telegram_account`; the
 owner receives both `telegram_account` and `admin`. Replace the example token
 checker with the site's identity provider in production. Use a dedicated
@@ -109,11 +110,11 @@ A separate encrypted file alone does not isolate a shared operator credential.
 
 | Surface | URL | Required role |
 |---|---|---|
-| Operational MCP | `/personal/_mcp` | `telegram_account` |
+| Operational MCP | `/personal/_meta/mcp` | `telegram_account` |
 | Operational REST | `/personal/_account/<operation>` | `telegram_account` |
 | Policy read/write | `/personal/_admin/get_policy`, `/personal/_admin/set_policy` | `admin` |
 | Revoke device | `/personal/_admin/revoke_session` | `admin` |
-| OpenAPI/Swagger | `/personal/_meta/schema_json`, `/personal/_meta/docs` | `admin` or `telegram_account` |
+| OpenAPI/Swagger | `/personal/_meta/api/schema_json`, `/personal/_meta/api/docs` | `admin` or `telegram_account` |
 
 REST operations are POST requests with JSON bodies. Management routes are
 excluded from the MCP tool tree. Schema discovery uses kajenn's caller filters;
@@ -216,7 +217,8 @@ users Telegram reports as missing; acceptance does not override privacy settings
 
 ## Read a group's history through MCP
 
-Send JSON-RPC to `/personal/_mcp` with the operator Bearer token:
+Send JSON-RPC to `/personal/_meta/mcp` with the operator Bearer token. A tool
+name is the route path with `.` as separator, for example `_account.get_messages`:
 
 ```json
 {
@@ -224,7 +226,7 @@ Send JSON-RPC to `/personal/_mcp` with the operator Bearer token:
   "id": 1,
   "method": "tools/call",
   "params": {
-    "name": "get_messages",
+    "name": "_account.get_messages",
     "arguments": {
       "chat_id": -1001234567890,
       "limit": 100,

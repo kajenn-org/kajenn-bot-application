@@ -2,15 +2,15 @@
 
 **Document version:** 0.1 · **Last updated:** 2026-10-08 · **Status:** 🔴 UNDER REVIEW
 
-This interface requires kajenn 0.4.1 or newer, providing the unified
-`discover(scope)` API for OpenAPI and MCP.
+This interface requires kajenn 0.10.1 or newer. Every kajenn routed application
+has an `api` face and an MCP face under `_meta`.
 
 The application limits discovery to its administrative branch. kajenn applies
 the authenticated caller's filters for both schema generation and MCP tool
 listing, using the same filtering mechanism as execution.
 
 Each Telegram or WhatsApp application also exposes its own administrative routing
-class. An administrative operation calls the owning application's Python API
+class on the branch `_admin`. An administrative operation calls the owning application's Python API
 without executing a command on a registered bot. The `bot_code` selects the
 registered credentials and configuration used for delivery.
 
@@ -18,13 +18,13 @@ For an application mounted at `/mybotapp`:
 
 | Surface | URL | Purpose |
 |---|---|---|
-| MCP | `/mybotapp/_mcp` | Streamable HTTP MCP endpoint |
+| MCP | `/mybotapp/_meta/mcp` | Streamable HTTP MCP endpoint |
 | REST | `/mybotapp/_admin/<operation>` | POST a JSON object of arguments |
-| OpenAPI | `/mybotapp/_meta/schema_json` | Administrative API schema |
-| Swagger UI | `/mybotapp/_meta/docs` | Browse the administrative API |
+| OpenAPI | `/mybotapp/_meta/api/schema_json` | Administrative API schema |
+| Swagger UI | `/mybotapp/_meta/api/docs` | Browse the administrative API |
 
-The MCP tool name is in the JSON-RPC body, not an extra URL segment. Tool names
-are operation names such as `send_message`, without an `_admin.` prefix.
+The MCP tool name is in the JSON-RPC body, not an extra URL segment. A tool name
+is the route path with `.` as separator, for example `_admin.send_message`.
 All REST operations use POST, including reads. String results such as a reminder
 or task identifier use kajenn's plain-text response; dictionary and list results
 use JSON. MCP wraps results in its standard tool response.
@@ -36,20 +36,18 @@ entry points are neither administrative routes nor MCP tools.
 
 ## Authentication
 
-Every administrative operation requires the kajenn `admin` role. Configure the
-hosting server's authentication for both the `rest` and `mcp` channels. For an
-existing identity application with an authentication route, the server options
-can include:
+Every administrative operation requires the kajenn `admin` role. The hosting
+server authenticates through its `_auth` application. Mount
+`AuthApplicationBase`, or a subclass that overrides `verify_credential`:
 
 ```python
-channels = {
-    "rest": {"authentication_route": "/identity/check"},
-    "mcp": {"authentication_route": "/identity/check"},
-}
+from kajenn import AsgiServer, AuthApplicationBase
+
+server = AsgiServer(applications=[AuthApplicationBase, ...])
 ```
 
-The identity service verifies the presented credential and returns the identity
-and its tags according to kajenn's authentication contract. A credential intended
+The `_auth` application verifies the presented credential. It returns the
+identity and its tags according to kajenn's authentication contract. A credential intended
 for administration must resolve to tags containing `admin`. OpenAPI and Swagger
 also require that role. Anonymous and non-admin users cannot discover or invoke
 the administrative tools.
@@ -70,7 +68,7 @@ curl --fail-with-body https://example.com/mybotapp/_admin/send_message \
   -d '{"bot_code":"team","chat_id":42,"text":"You have a new PR"}'
 ```
 
-Equivalent MCP `tools/call` body, sent to `/mybotapp/_mcp` with the same
+Equivalent MCP `tools/call` body, sent to `/mybotapp/_meta/mcp` with the same
 Authorization header:
 
 ```json
@@ -79,7 +77,7 @@ Authorization header:
   "id": 1,
   "method": "tools/call",
   "params": {
-    "name": "send_message",
+    "name": "_admin.send_message",
     "arguments": {
       "bot_code": "team",
       "chat_id": 42,

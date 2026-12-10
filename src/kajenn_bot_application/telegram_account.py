@@ -50,9 +50,9 @@ from telethon import TelegramClient, errors, events, functions, types, utils
 from telethon.sessions import StringSession
 
 from kajenn.application import ApplicationGrammar
-from kajenn.applications.mcp import McpOpenApiApplication
 from kajenn.exceptions import HTTPBadRequest, HTTPException, HTTPForbidden
 from kajenn.response import Response
+from kajenn.routed_application import RoutedApplication
 from .transcription import _LocalTranscriber
 from .account_store import _AccountStore
 from .account_journal import _AccountJournal
@@ -127,7 +127,7 @@ class _AccountGrammar(ApplicationGrammar):
         """Local account credentials, encrypted state and initial operation/chat grants."""
 
 
-class TelegramAccountApplication(McpOpenApiApplication):
+class TelegramAccountApplication(RoutedApplication):
     """Own one personal Telegram session with policy-checked REST/MCP operations."""
 
     grammar = _AccountGrammar
@@ -169,10 +169,11 @@ class TelegramAccountApplication(McpOpenApiApplication):
         self.scope_context = ContextVar("telegram_account_scope", default=None)
         self.event_errors = 0
         self.unscoped_deletions = 0
-        kwargs.setdefault("mcp_name_segment", "_mcp")
-        kwargs.setdefault("api_name", "_account")
-        super().__init__(routing_class=_AccountOperations(self), **kwargs)
-        self.route.add_branches({"name": "_admin", "instance": _AccountAdministration(self)})
+        super().__init__(**kwargs)
+        self.route.add_branches([
+            {"name": "_account", "instance": _AccountOperations(self)},
+            {"name": "_admin", "instance": _AccountAdministration(self)},
+        ])
         self.route.router_at_path("_meta").auth.configure(rule="admin|telegram_account")
 
     def _setting(self, name):
@@ -208,7 +209,7 @@ class TelegramAccountApplication(McpOpenApiApplication):
 
     async def __call__(self, scope, receive, send):
         segment = scope["path"].strip("/").partition("/")[0]
-        if segment in (self.api_name, "_admin") and scope.get("method") != "POST":
+        if segment in ("_account", "_admin") and scope.get("method") != "POST":
             await Response("Method Not Allowed", status_code=405, headers={"Allow": "POST"})(
                 scope, receive, send
             )

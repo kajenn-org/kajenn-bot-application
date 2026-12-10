@@ -104,7 +104,7 @@ After explicit pairing, start the server with the same private directory:
    .venv-account/bin/python -m examples.whatsapp_account.server \
      --session-dir "$HOME/.kajenn/whatsapp-test" --port 8766 --resync
 
-The endpoint is ``http://127.0.0.1:8766/whatsapp/_mcp``. The server creates a
+The endpoint is ``http://127.0.0.1:8766/whatsapp/_meta/mcp``. The server creates a
 private ``mcp.token`` inside the session directory. A client must supply its
 contents as the ``Authorization: Bearer <token>`` header; never paste it into
 chat, logs or source control. This command does not register an MCP client or
@@ -113,13 +113,14 @@ start a background system service. Stop it normally to flush the session.
 The local token identifies the account owner. The example gives that avatar
 ``whatsapp_account_read``, ``whatsapp_account_write``, ``whatsapp_account_manage``
 and ``admin`` roles, with an explicitly permissive initial account policy.
-Applications embedding the class must provide their own identity route and
+Applications embedding the class must provide their own ``_auth`` application and
 initial policy; an omitted policy denies operations. No credentials or pairing
 operations are exposed as tools.
 
 The source-tree server also exposes POST operations at
 ``/whatsapp/_account/<operation>``. The MCP endpoint receives JSON-RPC methods
-in the request body; tool names are not appended to its URL.
+in the request body; tool names are not appended to its URL. A tool name is
+the route path with ``.`` as separator, for example ``_account.get_contacts``.
 
 First MCP calls
 ~~~~~~~~~~~~~~~
@@ -131,7 +132,7 @@ This shell example reads the generated owner credential without printing it:
 
    export KAJENN_ACCOUNT_DIR="$HOME/.kajenn/whatsapp-test"
    export KAJENN_WHATSAPP_MCP_TOKEN="$(cat "$KAJENN_ACCOUNT_DIR/mcp.token")"
-   curl --fail-with-body http://127.0.0.1:8766/whatsapp/_mcp \
+   curl --fail-with-body http://127.0.0.1:8766/whatsapp/_meta/mcp \
      -H "Authorization: Bearer $KAJENN_WHATSAPP_MCP_TOKEN" \
      -H 'Content-Type: application/json' \
      --data '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
@@ -140,7 +141,7 @@ Use the same headers and endpoint for these request bodies:
 
 .. code-block:: json
 
-   {"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"get_contacts","arguments":{"query":"Carla","limit":10}}}
+   {"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"_account.get_contacts","arguments":{"query":"Carla","limit":10}}}
 
 Contact results include ``id``, ``pn`` and ``lid`` when observed. Choose the
 intended exact contact; do not treat a name match as authorization to send.
@@ -150,7 +151,7 @@ than guessing one from a display name. Then request a bounded local history page
 
 .. code-block:: json
 
-   {"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"get_messages","arguments":{"chat_id":"123@s.whatsapp.net","limit":20,"offset":0}}}
+   {"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"_account.get_messages","arguments":{"chat_id":"123@s.whatsapp.net","limit":20,"offset":0}}}
 
 Replace the illustrative ID with an actual permitted result. Follow
 ``next_offset`` until it is null, preserving the chat and search filters.
@@ -163,7 +164,7 @@ For a retained audio message, an explicit transcription request is:
 
 .. code-block:: json
 
-   {"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"transcribe_message","arguments":{"chat_id":"123@s.whatsapp.net","message_id":"RETURNED_MESSAGE_ID","language":"it"}}}
+   {"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"_account.transcribe_message","arguments":{"chat_id":"123@s.whatsapp.net","message_id":"RETURNED_MESSAGE_ID","language":"it"}}}
 
 A send uses ``send_text`` with explicit ``chat_id`` and ``text``. A reply uses
 ``reply_message`` with the original ``message_id`` as well. Both are real account
@@ -668,11 +669,11 @@ Pass ``--accounts /absolute/path/accounts.json`` with a mapping such as:
    }
 
 Each account must have been paired separately and have a distinct private
-session directory. Endpoints become ``/personal/_mcp`` and ``/support/_mcp``.
+session directory. Endpoints become ``/personal/_meta/mcp`` and ``/support/_meta/mcp``.
 Each application has its own database, policy, event journal, queue and lock.
 ``--session-dir`` still owns server storage and ``mcp.token``. This example uses
 one shared owner token for every mounted account: it is not tenant isolation.
-Use a proper kajenn identity application for independently authorized operators.
+Use a proper kajenn ``_auth`` application for independently authorized operators.
 
 On-demand voice transcription
 -----------------------------

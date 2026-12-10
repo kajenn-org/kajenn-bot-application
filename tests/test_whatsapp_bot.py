@@ -24,6 +24,7 @@ from kajenn_bot_application.bot import BotBaseApplication
 from kajenn_bot_application.whatsapp import WhatsAppBotApplication
 from examples.whatsapp_bot import DemoBot
 from tests.telegram.support import drain
+from tests.lifecycle_support import start_application
 
 pytest_plugins = ["tests.whatsapp.support"]
 
@@ -142,7 +143,7 @@ class SenderBot(DemoBot):
     ("restricted", None),
 ])
 async def test_command_context_through_signed_webhook_and_tasks(wa, user, command, reply):
-    await wa.app.on_startup()
+    await start_application(wa.app)
     await wa.app.register_bot(
         code="alpha", bot_class=SenderBot, token="secret-alpha",
         phone_number_id="1001", business_account_id="900",
@@ -167,7 +168,7 @@ async def test_command_context_through_signed_webhook_and_tasks(wa, user, comman
 
 
 async def test_command_sender_is_a_deep_copy_and_cannot_redirect_reply(wa):
-    await wa.app.on_startup()
+    await start_application(wa.app)
     await wa.app.register_bot(
         code="alpha", bot_class=SenderBot, token="secret-alpha",
         phone_number_id="1001", business_account_id="900",

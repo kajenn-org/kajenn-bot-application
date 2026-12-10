@@ -14,7 +14,7 @@
 
 """Administrative routes call their owning application, never a bot command.
 
-The provider-specific routers are mounted at /_admin and exposed at /_mcp.
+The provider-specific routers are on the branch /_admin and exposed at /_meta/mcp.
 Every operation requires the server's admin role. Registration selects a class
 from the deployment's bot_classes catalog; callers cannot import arbitrary code.
 Registry responses contain explicit non-secret metadata, excluding raw config,
@@ -69,17 +69,17 @@ class _Administration(RoutingClass):
         except ValueError as error:
             raise HTTPBadRequest("when must be an ISO 8601 datetime with timezone") from error
 
-    @route(channel_channels="mcp,rest", auth_rule="admin", openapi_method="post")
+    @route(channel_channels="mcp,api", auth_rule="admin", openapi_method="post")
     def list_bot_classes(self) -> list[str]:
         """List the deployment's allowed registration aliases."""
         return sorted(self.application.bot_classes)
 
-    @route(channel_channels="mcp,rest", auth_rule="admin", openapi_method="post")
+    @route(channel_channels="mcp,api", auth_rule="admin", openapi_method="post")
     def list_bots(self) -> list[dict[str, Any]]:
         """List registered bot metadata without credentials or raw configuration."""
         return [self._get_registration(code) for code in sorted(self.application.registrations)]
 
-    @route(channel_channels="mcp,rest", auth_rule="admin", openapi_method="post")
+    @route(channel_channels="mcp,api", auth_rule="admin", openapi_method="post")
     def get_bot_registration(self, code: str) -> dict[str, Any]:
         """Read non-secret registration metadata; never return tokens or config."""
         return self._get_registration(code)
@@ -90,31 +90,31 @@ class _Administration(RoutingClass):
                   "business_account_id")
         return {key: copy.deepcopy(record[key]) for key in fields if key in record}
 
-    @route(channel_channels="mcp,rest", auth_rule="admin", openapi_method="post")
+    @route(channel_channels="mcp,api", auth_rule="admin", openapi_method="post")
     async def activate_bot(self, code: str) -> dict[str, Any]:
         """Activate a saved registration, renewing its webhook where applicable."""
         await self.application.activate_bot(code)
         return self._get_registration(code)
 
-    @route(channel_channels="mcp,rest", auth_rule="admin", openapi_method="post")
+    @route(channel_channels="mcp,api", auth_rule="admin", openapi_method="post")
     async def send_text(self, bot_code: str, chat_id: int | str, text: str) -> list[Any]:
         """Send text in provider-sized chunks directly through the application."""
         self._require_recipient(chat_id)
         return await self.application.send_text(bot_code, chat_id, text)
 
-    @route(channel_channels="mcp,rest", auth_rule="admin", openapi_method="post")
+    @route(channel_channels="mcp,api", auth_rule="admin", openapi_method="post")
     async def send_announcement(
         self, bot_code: str, chat_ids: list[int | str], text: str
     ) -> list[dict[str, Any]]:
         """Send an announcement and report each destination's outcome."""
         return await self.application.send_announcement(bot_code, chat_ids, text)
 
-    @route(channel_channels="mcp,rest", auth_rule="admin", openapi_method="post")
+    @route(channel_channels="mcp,api", auth_rule="admin", openapi_method="post")
     async def queue_announcement(self, bot_code: str, chat_ids: list[int | str], text: str) -> str:
         """Queue an announcement and return its task identifier."""
         return await self.application.queue_announcement(bot_code, chat_ids, text)
 
-    @route(channel_channels="mcp,rest", auth_rule="admin", openapi_method="post")
+    @route(channel_channels="mcp,api", auth_rule="admin", openapi_method="post")
     async def create_conversation(
         self, bot_code: str, participants: list[dict[str, Any]], route: str,
         context: dict[str, Any] | None = None, expires_at: float | None = None,
@@ -124,12 +124,12 @@ class _Administration(RoutingClass):
             bot_code, participants=participants, route=route, context=context, expires_at=expires_at
         )
 
-    @route(channel_channels="mcp,rest", auth_rule="admin", openapi_method="post")
+    @route(channel_channels="mcp,api", auth_rule="admin", openapi_method="post")
     async def get_conversation(self, bot_code: str, conversation_id: str) -> dict[str, Any]:
         """Read a persisted conversation and its state."""
         return await self.application.get_conversation(bot_code, conversation_id)
 
-    @route(channel_channels="mcp,rest", auth_rule="admin", openapi_method="post")
+    @route(channel_channels="mcp,api", auth_rule="admin", openapi_method="post")
     async def send_conversation_message(
         self, bot_code: str, conversation_id: str, user_id: int | str, text: str,
         buttons: dict[str, str] | None = None, chat_id: int | str | None = None,
@@ -139,7 +139,7 @@ class _Administration(RoutingClass):
             bot_code, conversation_id, user_id, text, buttons=buttons, chat_id=chat_id
         )
 
-    @route(channel_channels="mcp,rest", auth_rule="admin", openapi_method="post")
+    @route(channel_channels="mcp,api", auth_rule="admin", openapi_method="post")
     async def update_conversation_context(
         self, bot_code: str, conversation_id: str, context: dict[str, Any], revision: int,
     ) -> dict[str, Any]:
@@ -148,14 +148,14 @@ class _Administration(RoutingClass):
             bot_code, conversation_id, context, revision=revision
         )
 
-    @route(channel_channels="mcp,rest", auth_rule="admin", openapi_method="post")
+    @route(channel_channels="mcp,api", auth_rule="admin", openapi_method="post")
     async def close_conversation(
         self, bot_code: str, conversation_id: str, state: str = "closed"
     ) -> None:
         """Close or cancel a conversation without making an admission decision."""
         await self.application.close_conversation(bot_code, conversation_id, state=state)
 
-    @route(channel_channels="mcp,rest", auth_rule="admin", openapi_method="post")
+    @route(channel_channels="mcp,api", auth_rule="admin", openapi_method="post")
     async def schedule_reminder(
         self, bot_code: str, chat_id: int | str, text: str, when: str,
         conversation_id: str | None = None, user_id: int | str | None = None,
@@ -167,12 +167,12 @@ class _Administration(RoutingClass):
             conversation_id=conversation_id, user_id=user_id,
         )
 
-    @route(channel_channels="mcp,rest", auth_rule="admin", openapi_method="post")
+    @route(channel_channels="mcp,api", auth_rule="admin", openapi_method="post")
     async def get_reminder(self, code: str) -> dict[str, Any]:
         """Read a reminder's schedule and delivery state."""
         return await self.application.get_reminder(code)
 
-    @route(channel_channels="mcp,rest", auth_rule="admin", openapi_method="post")
+    @route(channel_channels="mcp,api", auth_rule="admin", openapi_method="post")
     async def cancel_reminder(self, code: str) -> bool:
         """Cancel a pending reminder; false means it already left pending state."""
         return await self.application.cancel_reminder(code)
@@ -183,7 +183,7 @@ class _TelegramAdministration(_Administration):
 
     application: TelegramBotApplication
 
-    @route(channel_channels="mcp,rest", auth_rule="admin", openapi_method="post")
+    @route(channel_channels="mcp,api", auth_rule="admin", openapi_method="post")
     async def register_bot(
         self, code: str, bot_class: str, token: str, name: str = "",
         icon: str | None = None, config: dict[str, Any] | None = None,
@@ -195,14 +195,14 @@ class _TelegramAdministration(_Administration):
         )
         return self._get_registration(code)
 
-    @route(channel_channels="mcp,rest", auth_rule="admin", openapi_method="post")
+    @route(channel_channels="mcp,api", auth_rule="admin", openapi_method="post")
     async def send_message(
         self, bot_code: str, chat_id: int, text: str, reply_markup: dict[str, Any] | None = None,
     ) -> Any:
         """Send one Telegram message without invoking a bot command."""
         return await self.application.send_message(bot_code, chat_id, text, reply_markup=reply_markup)
 
-    @route(channel_channels="mcp,rest", auth_rule="admin", openapi_method="post")
+    @route(channel_channels="mcp,api", auth_rule="admin", openapi_method="post")
     async def send_poll(
         self, bot_code: str, chat_id: int, question: str, options: list[str],
         is_anonymous: bool = True, allows_multiple_answers: bool = False, route: str | None = None,
@@ -213,12 +213,12 @@ class _TelegramAdministration(_Administration):
             allows_multiple_answers=allows_multiple_answers, route=route,
         )
 
-    @route(channel_channels="mcp,rest", auth_rule="admin", openapi_method="post")
+    @route(channel_channels="mcp,api", auth_rule="admin", openapi_method="post")
     async def get_poll(self, bot_code: str, poll_id: str) -> dict[str, Any]:
         """Read tracked Telegram poll results."""
         return await self.application.get_poll(bot_code, poll_id)
 
-    @route(channel_channels="mcp,rest", auth_rule="admin", openapi_method="post")
+    @route(channel_channels="mcp,api", auth_rule="admin", openapi_method="post")
     async def stop_poll(self, bot_code: str, poll_id: str) -> Any:
         """Close a native Telegram poll."""
         return await self.application.stop_poll(bot_code, poll_id)
@@ -229,7 +229,7 @@ class _WhatsAppAdministration(_Administration):
 
     application: WhatsAppBotApplication
 
-    @route(channel_channels="mcp,rest", auth_rule="admin", openapi_method="post")
+    @route(channel_channels="mcp,api", auth_rule="admin", openapi_method="post")
     async def register_bot(
         self, code: str, bot_class: str, token: str, phone_number_id: str, business_account_id: str,
         name: str = "", icon: str | None = None, config: dict[str, Any] | None = None,
@@ -242,12 +242,12 @@ class _WhatsAppAdministration(_Administration):
         )
         return self._get_registration(code)
 
-    @route(channel_channels="mcp,rest", auth_rule="admin", openapi_method="post")
+    @route(channel_channels="mcp,api", auth_rule="admin", openapi_method="post")
     async def send_message(self, bot_code: str, chat_id: str, text: str) -> Any:
         """Send a WhatsApp message inside the recipient's open service window."""
         return await self.application.send_message(bot_code, chat_id, text)
 
-    @route(channel_channels="mcp,rest", auth_rule="admin", openapi_method="post")
+    @route(channel_channels="mcp,api", auth_rule="admin", openapi_method="post")
     async def send_template(
         self, bot_code: str, chat_id: str, name: str, language: str,
         components: list[dict[str, Any]] | None = None,
@@ -257,12 +257,12 @@ class _WhatsAppAdministration(_Administration):
             bot_code, chat_id, name=name, language=language, components=components
         )
 
-    @route(channel_channels="mcp,rest", auth_rule="admin", openapi_method="post")
+    @route(channel_channels="mcp,api", auth_rule="admin", openapi_method="post")
     async def get_message(self, bot_code: str, message_id: str) -> dict[str, Any]:
         """Read the provider acceptance and delivery status of a sent message."""
         return await self.application.get_message(bot_code, message_id)
 
-    @route(channel_channels="mcp,rest", auth_rule="admin", openapi_method="post")
+    @route(channel_channels="mcp,api", auth_rule="admin", openapi_method="post")
     async def send_announcement(
         self, bot_code: str, chat_ids: list[str], text: str = "",
         template: dict[str, Any] | None = None,
@@ -270,7 +270,7 @@ class _WhatsAppAdministration(_Administration):
         """Send text or an explicit template and report each destination's outcome."""
         return await self.application.send_announcement(bot_code, chat_ids, text, template=template)
 
-    @route(channel_channels="mcp,rest", auth_rule="admin", openapi_method="post")
+    @route(channel_channels="mcp,api", auth_rule="admin", openapi_method="post")
     async def queue_announcement(
         self, bot_code: str, chat_ids: list[str], text: str = "",
         template: dict[str, Any] | None = None,
@@ -278,7 +278,7 @@ class _WhatsAppAdministration(_Administration):
         """Queue text or a template; sending eligibility is checked at execution."""
         return await self.application.queue_announcement(bot_code, chat_ids, text, template=template)
 
-    @route(channel_channels="mcp,rest", auth_rule="admin", openapi_method="post")
+    @route(channel_channels="mcp,api", auth_rule="admin", openapi_method="post")
     async def schedule_reminder(
         self, bot_code: str, chat_id: str, when: str, text: str = "",
         conversation_id: str | None = None, user_id: str | None = None,
