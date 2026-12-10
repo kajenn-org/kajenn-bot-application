@@ -148,3 +148,74 @@ class _AccountAdministration(RoutingClass):
     async def revoke_session(self) -> dict:
         """Log out this Telegram device and erase the stored authorization."""
         return await self.application.revoke_session()
+
+
+class _AccountSelfService(RoutingClass):
+    """REST routes of the multi-account mode that act only on the session of the caller.
+
+    The application replaces the auth rule of each route with the member tag.
+    """
+
+    def __init__(self, application: "TelegramAccountApplication"):
+        self.application: TelegramAccountApplication
+        self.application = application
+        self.route.plug("channel")
+
+    @route(channel_channels="rest", auth_rule="telegram_account", openapi_method="post")
+    async def start_login(self, phone: str) -> dict:
+        """Request a Telegram login code for your own session."""
+        return await self.application.start_login(phone)
+
+    @route(channel_channels="rest", auth_rule="telegram_account", openapi_method="post")
+    async def complete_login(self, code: str | None = None, password: str | None = None) -> dict:
+        """Complete your own login with the code, then with the 2FA password if required."""
+        return await self.application.complete_login(code=code, password=password)
+
+    @route(channel_channels="rest", auth_rule="telegram_account", openapi_method="post")
+    async def get_policy(self) -> dict:
+        """Get your own policy and the ceiling that limits it."""
+        return await self.application.get_member_policy(self.application.identity)
+
+    @route(channel_channels="rest", auth_rule="telegram_account", openapi_method="post")
+    async def set_policy(self, policy: dict) -> dict:
+        """Replace your own grants; they must stay within your ceiling."""
+        return await self.application.set_policy(policy=policy)
+
+    @route(channel_channels="rest", auth_rule="telegram_account", openapi_method="post")
+    async def revoke_session(self) -> dict:
+        """Log out your own Telegram device and erase its stored authorization."""
+        return await self.application.revoke_session()
+
+
+class _AccountMemberAdministration(RoutingClass):
+    """Administrator REST routes of the multi-account mode; no route reads messages."""
+
+    def __init__(self, application: "TelegramAccountApplication"):
+        self.application: TelegramAccountApplication
+        self.application = application
+        self.route.plug("channel")
+
+    @route(channel_channels="rest", auth_rule="admin", openapi_method="post")
+    async def get_sessions(self) -> dict:
+        """List member sessions with their Telegram accounts."""
+        return await self.application.get_sessions()
+
+    @route(channel_channels="rest", auth_rule="admin", openapi_method="post")
+    async def get_policy(self, identity: str) -> dict:
+        """Get the policy and the ceiling of one member."""
+        return await self.application.get_member_policy(identity)
+
+    @route(channel_channels="rest", auth_rule="admin", openapi_method="post")
+    async def set_policy(self, identity: str, policy: dict) -> dict:
+        """Set the ceiling and the policy of one member."""
+        return await self.application.set_member_policy(identity, policy)
+
+    @route(channel_channels="rest", auth_rule="admin", openapi_method="post")
+    async def revoke_session(self, identity: str) -> dict:
+        """Log out the Telegram device of one member."""
+        return await self.application.revoke_member_session(identity)
+
+    @route(channel_channels="rest", auth_rule="admin", openapi_method="post")
+    async def get_audit_log(self, identity: str, after_id: int = 0, limit: int = 100) -> dict:
+        """Read the audit records of one member."""
+        return await self.application.get_member_audit_log(identity, after_id, limit)

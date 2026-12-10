@@ -47,6 +47,10 @@ search, sending, channel/group creation and membership administration through
 REST/MCP. Sessions are encrypted locally; grants default to deny. Login stays
 local and policy management is restricted to an administrator.
 
+The multi-account mode gives each authenticated member of a site their own
+session on one server, with self-service login through REST. See
+[Telegram accounts for site members](docs/guides/telegram-account-members.md).
+
 See the [personal account guide](docs/guides/telegram-account.md). Personal account
 access and REST/MCP bot administration are included in the **0.2.0b1 beta**.
 
