@@ -9,7 +9,7 @@ the operation, not by whether the caller uses REST, MCP or Python.
 |---|---|---|---|
 | `TelegramBotApplication` | BotFather bot token; HTTPS webhook for receiving | Exported by the package | [Telegram bot](guides/telegram.md) |
 | `WhatsAppBotApplication` | Business number and Meta Cloud API credentials; HTTPS webhook | Exported by the package | [WhatsApp Business bot](guides/whatsapp.md) |
-| `TelegramAccountApplication` | Personal Telegram sessions through MTProto; local enrollment, or one session for each site member with REST login | Base in 0.2.0b1; 37-tool expansion in the pending 0.3.0b1 beta; multi-account mode unreleased | [Telegram account](guides/telegram-account.md), [site members](guides/telegram-account-members.md) |
+| `TelegramAccountApplication` | Personal Telegram sessions through MTProto; local enrollment, or one session for each site member with REST login | Base in 0.2.0b1; 37 tools and the multi-account mode in 0.3.0b1 | [Telegram account](guides/telegram-account.md), [site members](guides/telegram-account-members.md) |
 | `examples.whatsapp_account.application.WhatsAppAccountApplication` | Personal WhatsApp linked device through the patched native Tryx library | Source-tree prototype, 76 tools; absent from the wheel | [WhatsApp account](guides/whatsapp-account-prototype.rst) |
 
 `BotBaseApplication` supplies shared bot behavior. Personal account applications
@@ -56,8 +56,8 @@ rights and availability still apply even when local policy allows an operation.
 These pages describe the source revision used by their documentation build.
 A branch push does not publish a new PyPI version or guarantee a new public
 Read the Docs build. Use the version selector and build revision when comparing
-online documentation with an installation. The release tag `v0.2.0b1` contains
-the initial personal Telegram commands, not the expanded branch's full set.
+online documentation with an installation. The release tag `v0.3.0b1` contains
+the 37 personal Telegram commands and the multi-account mode.
 The personal WhatsApp prototype requires its source checkout and patched native
 dependency; installing the package wheel alone cannot start it.
 
