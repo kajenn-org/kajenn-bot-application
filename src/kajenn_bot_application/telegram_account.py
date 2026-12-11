@@ -201,6 +201,7 @@ class TelegramAccountApplication(RoutedApplication):
         self._factory = client_factory
         self._sessions: dict[str | None, _AccountSession] = {}
         self._index = None
+        self._failed: dict[str, str] = {}
         self._started = False
         self._routes_installed = False
         self._lifecycle = asyncio.Lock()
@@ -284,8 +285,13 @@ class TelegramAccountApplication(RoutedApplication):
         """The session of the current caller."""
         if not self._started:
             raise RuntimeError("account application has not started")
-        session = self._sessions.get(self.identity)
+        identity = self.identity
+        session = self._sessions.get(identity)
         if session is None:
+            if identity in self._failed:
+                raise HTTPException(
+                    503, "the Telegram session of this member did not open; start the login "
+                    "again or ask an administrator to delete the session")
             raise HTTPException(409, "personal Telegram account requires login")
         return session
 
@@ -399,7 +405,12 @@ class TelegramAccountApplication(RoutedApplication):
         try:
             for identity in saved["identities"] if saved else []:
                 session = self._new_session(identity)
-                await self._open_session(session)
+                try:
+                    await self._open_session(session)
+                except Exception as exc:
+                    # The state of one member must not stop the other members.
+                    self._failed[identity] = type(exc).__name__
+                    continue
                 self._sessions[identity] = session
         except BaseException:
             try:
@@ -492,6 +503,7 @@ class TelegramAccountApplication(RoutedApplication):
             if not self._started:
                 return
             self._started = False
+            self._failed = {}
             try:
                 await self._release_sessions(save=True)
             finally:
@@ -540,21 +552,43 @@ class TelegramAccountApplication(RoutedApplication):
             session = self._sessions.get(identity)
             if session is not None:
                 return session
-            if len(self._sessions) >= self.max_accounts:
+            if identity in self._failed:
+                # A new login retries a session that did not open at startup.
+                session = self._new_session(identity)
+                try:
+                    await self._open_session(session)
+                except Exception as exc:
+                    self._failed[identity] = type(exc).__name__
+                    raise HTTPException(
+                        503, "the Telegram session of this member did not open; ask an "
+                        "administrator to delete the session") from None
+                del self._failed[identity]
+                self._sessions[identity] = session
+                return session
+            if len(self._sessions) + len(self._failed) >= self.max_accounts:
                 raise HTTPException(409, "the site reached its maximum number of Telegram accounts")
             session = self._new_session(identity)
             await self._open_session(session)
             try:
-                self._index.save({"identities": [*self._sessions, identity]})
+                self._save_index(identity)
             except BaseException:
                 await self._release(session)
                 raise
             self._sessions[identity] = session
             return session
 
-    def _limit_login(self, session, phone):
+    def _save_index(self, added=None):
+        """Write the identities of all member sessions, open or failed, to the index."""
+        identities = set(self._sessions) | set(self._failed)
+        if added is not None:
+            identities.add(added)
+        self._index.save({"identities": sorted(identities)})
+
+    def _check_phone(self, phone):
         if not isinstance(phone, str) or not PHONE_PATTERN.fullmatch(phone):
             raise HTTPBadRequest("phone must use the international format, for example +39123456789")
+
+    def _limit_login(self, session):
         now = time.monotonic()
         session.login_requests = [t for t in session.login_requests if now - t < LOGIN_WINDOW]
         if len(session.login_requests) >= LOGIN_LIMIT:
@@ -568,12 +602,15 @@ class TelegramAccountApplication(RoutedApplication):
 
     async def start_login(self, phone: str) -> dict:
         """Request a login code for the session of the caller; no credential is returned."""
+        if self.multi:
+            # Validate before the first login of a member creates any state.
+            self._check_phone(phone)
         session = await self._login_session()
         async with session.lock:
             if session.authorized:
                 raise HTTPBadRequest("revoke the existing session before changing account")
             if self.multi:
-                self._limit_login(session, phone)
+                self._limit_login(session)
             session.clear_login()
             await session.client.disconnect()
             session.client = self._new_client()
@@ -737,11 +774,12 @@ class TelegramAccountApplication(RoutedApplication):
         """List member sessions for administrators; no message data is included."""
         if not self.multi or not self._started:
             raise RuntimeError("member sessions exist only in a started multi-account mode")
-        return {"items": [
-            {"identity": session.identity, "authorized": session.authorized,
-             "account": copy.deepcopy(session.account)}
-            for session in sorted(self._sessions.values(), key=lambda item: item.identity)
-        ]}
+        items = [{"identity": session.identity, "authorized": session.authorized,
+                  "account": copy.deepcopy(session.account), "failed": None}
+                 for session in self._sessions.values()]
+        items += [{"identity": identity, "authorized": False, "account": None, "failed": failure}
+                  for identity, failure in self._failed.items()]
+        return {"items": sorted(items, key=lambda item: item["identity"])}
 
     async def get_member_policy(self, identity: str) -> dict:
         session = self._member_session(identity)
@@ -767,6 +805,38 @@ class TelegramAccountApplication(RoutedApplication):
         self._member_session(identity)
         with self.member(identity):
             return await self.revoke_session()
+
+    async def delete_member_session(self, identity: str) -> dict:
+        """Log out one member, then remove their files and their index entry.
+
+        Administrators only. A failed logout stops the deletion, so the Telegram
+        device of the member is never left authorized without a stored session.
+        A session that did not open at startup cannot log out; its files are removed.
+        """
+        if not self.multi:
+            raise RuntimeError("member identities exist only in the multi-account mode")
+        if not isinstance(identity, str) or not identity:
+            raise HTTPBadRequest("identity must be a nonempty string")
+        async with self._lifecycle:
+            if not self._started:
+                raise RuntimeError("account application has not started")
+            session = self._sessions.get(identity)
+            if session is None and identity not in self._failed:
+                raise HTTPException(404, "no Telegram session for this member")
+            if session is not None:
+                with self.member(identity):
+                    await self.revoke_session()
+                async with session.lock:
+                    await self._release(session)
+            else:
+                session = self._new_session(identity)
+            self._sessions.pop(identity, None)
+            self._failed.pop(identity, None)
+            self._save_index()
+            for path in (session.path, session.journal_path):
+                path.unlink(missing_ok=True)
+                path.with_name(path.name + ".lock").unlink(missing_ok=True)
+            return {"identity": identity, "deleted": True}
 
     async def get_member_audit_log(self, identity: str, after_id: int = 0,
                                    limit: int = 100) -> dict:

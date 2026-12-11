@@ -20,6 +20,8 @@ account of that member. The single-account mode in the
   their own grants. An administrator can set a different ceiling for one member.
 - A member revokes their own session. An administrator revokes the session of
   any member, but has no route to the messages of a member.
+- An administrator deletes the session of a member. The deletion logs out the
+  Telegram device, removes the files of the member and frees their slot.
 - One `api_id` and one `api_hash` serve all sessions.
 - Each member reads their own audit records. An administrator reads the audit
   records of any member.
@@ -71,6 +73,7 @@ member in the authentication store.
 | Member policy | `/telegram/_admin/get_policy`, `/telegram/_admin/set_policy` (with `identity`) | `admin` |
 | Member revocation | `/telegram/_admin/revoke_session` (with `identity`) | `admin` |
 | Member audit | `/telegram/_admin/get_audit_log` (with `identity`) | `admin` |
+| Member deletion | `/telegram/_admin/delete_session` (with `identity`) | `admin` |
 | OpenAPI/Swagger | `/telegram/_meta/api/schema_json`, `/telegram/_meta/api/docs` | `admin` or member tag |
 
 All `_account`, `_self` and `_admin` routes accept POST only. The identity of a
@@ -79,7 +82,8 @@ the member tag cannot call operational routes.
 
 ## Log in
 
-The first `start_login` of a member creates their session. Then:
+The first `start_login` with a valid phone number creates the session of the
+member. Then:
 
 1. Send `POST /telegram/_self/start_login` with `{"phone": "+39123456789"}`.
 2. Read the login code in the Telegram application.
@@ -124,6 +128,22 @@ single-account mode.
 At startup the application opens every session in the index and connects its
 client. All sessions run in one process, with one Telegram connection for each
 member. Operations of one member do not wait for operations of another member.
+
+A session that does not open at startup does not stop the other members. For
+example, its file does not decrypt, or Telegram refuses its connection. The
+calls of that member answer 503. `_admin/get_sessions` shows the error name in
+`failed`. A new `start_login` of the member opens the session again. If it
+fails again, an administrator deletes the session with `_admin/delete_session`.
+A failed session cannot log out, so its Telegram device stays authorized. The
+member removes that device in the Telegram settings.
+
+## Delete a member session
+
+Send `POST /telegram/_admin/delete_session` with `{"identity": "..."}`. The
+application logs out the Telegram device of the member. Then it removes the
+state file, the journal and their lock files, and the identity from the index.
+If Telegram does not confirm the logout, the deletion stops and the files stay.
+A failed session counts toward `max_accounts` until an administrator deletes it.
 
 ## Register the MCP endpoint
 

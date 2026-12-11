@@ -216,6 +216,11 @@ class _AccountMemberAdministration(RoutingClass):
         return await self.application.revoke_member_session(identity)
 
     @route(channel_channels="api", auth_rule="admin", openapi_method="post")
+    async def delete_session(self, identity: str) -> dict:
+        """Log out one member and remove their session files and index entry."""
+        return await self.application.delete_member_session(identity)
+
+    @route(channel_channels="api", auth_rule="admin", openapi_method="post")
     async def get_audit_log(self, identity: str, after_id: int = 0, limit: int = 100) -> dict:
         """Read the audit records of one member."""
         return await self.application.get_member_audit_log(identity, after_id, limit)

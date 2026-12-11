@@ -123,8 +123,9 @@ async def test_login_is_rest_only_and_limited_to_members(site):
     assert (await stranger.rest("_account/get_status")).status_code == 403
     status = await alice.rest("_account/get_status")
     assert status.json()["authorized"] is False
-    assert not (app.sessions_path / "index.enc").exists()
     assert (await alice.rest("_self/start_login", phone="not-a-phone")).status_code == 400
+    assert not (app.sessions_path / "index.enc").exists()
+    assert (await alice.rest("_account/get_status")).json()["authorized"] is False
     await alice.login()
     assert (await alice.rest("_account/get_status")).json()["account"]["id"] == 7
     assert (await http.get("/telegram/_self/get_policy",
@@ -267,6 +268,78 @@ async def test_sessions_survive_restart_with_separate_keys(site, tmp_path):
     assert (await bob.rest("_account/send_text", chat_id=CHAT, text="x")).status_code == 200
     assert (await Member(http, "carol").rest(
         "_self/start_login", phone="+39123456789")).status_code == 409
+
+
+async def test_a_failed_member_session_does_not_stop_other_members(site):
+    app, http, key = site
+    alice, bob, root = Member(http, "alice"), Member(http, "bob"), Member(http, "root")
+    await alice.login()
+    await bob.login()
+    with app.member("alice"):
+        alice_path = app.session.path
+    await app.on_shutdown()
+    alice_path.write_bytes(b"not a Fernet token")
+    await start_application(app)
+    assert (await bob.rest("_account/send_text", chat_id=CHAT, text="x")).status_code == 200
+    assert (await alice.rest("_account/send_text", chat_id=CHAT, text="x")).status_code == 503
+    sessions = (await root.rest("_admin/get_sessions")).json()["items"]
+    assert [(item["identity"], item["authorized"], item["failed"]) for item in sessions] == [
+        ("alice", False, "InvalidToken"), ("bob", True, None)]
+    # A new login retries the session; the corrupt state fails again.
+    response = await alice.rest("_self/start_login", phone="+39123456789")
+    assert response.status_code == 503
+    # The failed member still holds a slot until an administrator deletes the session.
+    assert (await Member(http, "carol").rest(
+        "_self/start_login", phone="+39123456789")).status_code == 409
+    assert (await root.rest("_admin/delete_session", identity="alice")).json() == {
+        "identity": "alice", "deleted": True}
+    assert not alice_path.exists()
+    await alice.login()
+    assert (await alice.rest("_account/send_text", chat_id=CHAT, text="y")).status_code == 200
+
+
+async def test_administrator_deletes_a_member_session_and_frees_its_slot(site):
+    app, http, key = site
+    alice, bob, root = Member(http, "alice"), Member(http, "bob"), Member(http, "root")
+    carol = Member(http, "carol")
+    await alice.login()
+    await bob.login()
+    with app.member("alice"):
+        alice_client = app.client
+        alice_path = app.session.path
+        journal_path = app.session.journal_path
+    assert (await carol.rest("_self/start_login", phone="+39123456789")).status_code == 409
+    assert (await alice.rest("_admin/delete_session", identity="bob")).status_code == 403
+    assert (await root.rest("_admin/delete_session", identity="nobody")).status_code == 404
+    response = await root.rest("_admin/delete_session", identity="alice")
+    assert response.json() == {"identity": "alice", "deleted": True}
+    assert ("logout",) in alice_client.calls
+    assert not alice_path.exists() and not journal_path.exists()
+    assert not alice_path.with_name(alice_path.name + ".lock").exists()
+    sessions = (await root.rest("_admin/get_sessions")).json()["items"]
+    assert [item["identity"] for item in sessions] == ["bob"]
+    await carol.login()
+    await app.on_shutdown()
+    await start_application(app)
+    sessions = (await root.rest("_admin/get_sessions")).json()["items"]
+    assert [item["identity"] for item in sessions] == ["bob", "carol"]
+
+
+async def test_failed_logout_stops_the_deletion(site):
+    app, http, _ = site
+    alice, root = Member(http, "alice"), Member(http, "root")
+    await alice.login()
+    with app.member("alice"):
+        client = app.client
+        path = app.session.path
+
+    async def refused_logout():
+        return False
+
+    client.log_out = refused_logout
+    assert (await root.rest("_admin/delete_session", identity="alice")).status_code == 503
+    assert path.exists()
+    assert (await alice.rest("_account/get_status")).json()["authorized"] is True
 
 
 async def test_lower_site_ceiling_clears_member_grants(tmp_path):
