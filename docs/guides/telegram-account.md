@@ -6,8 +6,8 @@
 MTProto. It is a separate application in the same distribution as the Telegram
 and WhatsApp bots. It does not inherit bot registration, webhook processing or
 bot conversations. This guide describes the single-account mode. For one session
-for each member of a site, see [Telegram accounts for site members](telegram-account-members.md). The base application is included in `0.2.0b1`. The `0.3.0b1` source version extends it to
-37 MCP tools; the additions below are not yet published on PyPI.
+for each member of a site, see [Telegram accounts for site members](telegram-account-members.md). The base application is included in `0.2.0b1`. The `0.3.0b1` release extends it to
+37 MCP tools.
 
 Use it for a local developer service: an authenticated MCP client can read a
 permitted group's history, send a message, or create and administer a channel
@@ -17,10 +17,9 @@ using a personal session does not override Telegram's sender presentation.
 
 ## Install and enroll locally
 
-Install the beta with `python -m pip install "kajenn-bot-application==0.2.0b1"`.
-To use the enrollment and configuration examples below, clone the repository,
-use the current source checkout for the expanded commands, and install it with
-`python -m pip install .`. Tag `v0.2.0b1` contains the original command set.
+Install the beta with `python -m pip install "kajenn-bot-application==0.3.0b1"`.
+To use the enrollment and configuration examples below, clone the repository at
+tag `v0.3.0b1` and install it with `python -m pip install .`.
 The examples are included in the source checkout, not the installed wheel.
 The package includes Telethon, cryptography and filelock; kajenn 0.10.1 or newer
 provides authenticated REST/MCP discovery. There is no webhook or polling loop:

@@ -11,7 +11,7 @@ Both examples mount a bot application and an encrypted filesystem registry.
 ```bash
 git clone https://github.com/kajenn-org/kajenn-bot-application.git
 cd kajenn-bot-application
-git switch --detach v0.2.0b1
+git switch --detach v0.3.0b1
 python -m venv .venv
 source .venv/bin/activate
 python -m pip install .
@@ -22,7 +22,7 @@ and the equivalent environment-variable syntax in PowerShell.
 Installation brings in `kajenn>=0.10.1`; no sibling server checkout is required.
 The examples are part of the source checkout, not the installed wheel. For an
 existing deployment that supplies its own configuration, install the beta with
-`python -m pip install "kajenn-bot-application==0.2.0b1"`.
+`python -m pip install "kajenn-bot-application==0.3.0b1"`.
 
 ## Prepare durable storage
 
