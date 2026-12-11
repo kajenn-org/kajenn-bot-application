@@ -14,6 +14,9 @@
 
 """Encrypted, owner-readable account state with a single-process lease."""
 
+import base64
+import hashlib
+import hmac
 import json
 import os
 import tempfile
@@ -59,3 +62,20 @@ class _AccountStore:
 
     def close(self):
         self.lease.release()
+
+
+def _member_store(directory: Path, master_key: str, identity: str) -> tuple[Path, str]:
+    """Return the state path and the Fernet key of one member, derived from the master key.
+
+    The file name does not show the identity. Each member has a different key.
+    """
+    secret = master_key.encode()
+    name = hmac.new(secret, b"name\0" + identity.encode(), hashlib.sha256).hexdigest()[:32]
+    key = hmac.new(secret, b"key\0" + identity.encode(), hashlib.sha256).digest()
+    return directory / f"{name}.enc", base64.urlsafe_b64encode(key).decode()
+
+
+def _index_store(directory: Path, master_key: str) -> tuple[Path, str]:
+    """Return the path and the Fernet key of the encrypted list of member identities."""
+    key = hmac.new(master_key.encode(), b"index\0", hashlib.sha256).digest()
+    return directory / "index.enc", base64.urlsafe_b64encode(key).decode()

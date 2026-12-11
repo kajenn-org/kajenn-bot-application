@@ -64,12 +64,16 @@ class _AccountJournal:
         self.commit(state)
 
     def page(self, collection, account_id, after_id, limit, allowed) -> dict:
+        return self.select(collection, after_id, limit,
+                           lambda record: record["account_id"] == account_id and allowed(record))
+
+    def page_all(self, collection, after_id, limit) -> dict:
+        """Return records of every Telegram account of this journal, for administrators."""
+        return self.select(collection, after_id, limit, lambda record: True)
+
+    def select(self, collection, after_id, limit, selected) -> dict:
         records = self.state[collection]
-        visible = [
-            record
-            for record in records
-            if record["account_id"] == account_id and record["id"] > after_id and allowed(record)
-        ]
+        visible = [record for record in records if record["id"] > after_id and selected(record)]
         items = visible[:limit]
         return {
             "items": copy.deepcopy(items),
