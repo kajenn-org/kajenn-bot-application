@@ -27,19 +27,18 @@ from telethon import errors, events, functions, types, utils
 import httpx
 import pytest
 from cryptography.fernet import Fernet, InvalidToken
-from genro_routes import route
-from kajenn import AsgiServer, RoutedApplication
+from kajenn import AsgiServer, AuthApplicationBase
 from kajenn.exceptions import HTTPException, HTTPBadRequest, HTTPForbidden, HTTPUnauthorized
 from kajenn_bot_application.account_store import _AccountStore
 from kajenn_bot_application import TelegramAccountApplication
 from examples.telegram_account.config import TelegramAccountConfiguration
 from tests.account.support import CHAT, OTHER, FakeTelegram
 from tests.storage_support import site_mounts
+from tests.lifecycle_support import announce_ready, start_application
 
 
-class AccountIdentity(RoutedApplication):
-    @route()
-    def check(self, credential: str = "", channel: str = "") -> dict:
+class AccountIdentity(AuthApplicationBase):
+    def verify_credential(self, credential: str) -> dict:
         tags = {
             "Bearer operator": ["telegram_account"],
             "Bearer owner": ["admin", "telegram_account"],
@@ -47,7 +46,10 @@ class AccountIdentity(RoutedApplication):
         }
         if credential not in tags:
             raise HTTPUnauthorized("invalid credential")
-        return {"identity": credential, "tags": tags[credential], "data": {}}
+        return {
+            "identity": credential, "group": None, "tags": tags[credential],
+            "data": {}, "valid_until": None,
+        }
 
 
 @pytest.fixture
@@ -55,7 +57,7 @@ async def account(tmp_path):
     key = Fernet.generate_key().decode()
     server = AsgiServer(
         applications=[
-            (AccountIdentity, {"code": "identity"}),
+            AccountIdentity,
             (
                 TelegramAccountApplication,
                 {
@@ -69,11 +71,11 @@ async def account(tmp_path):
             ),
         ],
         storage=site_mounts(tmp_path),
-        channels={name: {"authentication_route": "/identity/check"} for name in ("rest", "mcp")},
         plugins={"openapi": True},
     )
     app = server.applications["personal"]
-    await app.on_startup()
+    await announce_ready(server)
+    await start_application(app)
     await app.start_login("+39123456789")
     await app.complete_login(code="12345")
     async with httpx.AsyncClient(
@@ -89,7 +91,7 @@ class AccountCalls:
 
     async def mcp(self, method, params=None, token="operator"):
         response = await self.http.post(
-            "/personal/_mcp",
+            "/personal/_meta/mcp",
             headers={"Authorization": f"Bearer {token}"},
             json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params or {}},
         )
@@ -107,7 +109,7 @@ async def test_account_is_separate_and_credentials_never_enter_mcp(account):
     app, http, key = account
     calls = AccountCalls(http)
     result = await calls.mcp("tools/list")
-    names = {tool["name"] for tool in result["result"]["tools"]}
+    names = {tool["name"].removeprefix("_account.") for tool in result["result"]["tools"]}
     assert {
         "get_messages",
         "get_chats",
@@ -127,7 +129,7 @@ async def test_account_is_separate_and_credentials_never_enter_mcp(account):
     assert "private-api-hash" not in json.dumps(result)
     assert key not in json.dumps(result)
     assert (await calls.mcp("tools/list", token="reader"))["result"]["tools"] == []
-    status = await calls.mcp("tools/call", {"name": "get_status"})
+    status = await calls.mcp("tools/call", {"name": "_account.get_status"})
     assert status["result"]["structuredContent"]["account"]["id"] == 7
 
 
@@ -143,7 +145,7 @@ async def test_deny_by_default_and_no_self_escalation(account):
             {"operations": ["*"], "chats": {"*": ["read", "write", "admin"]}}, token="operator"
         )
     ).status_code == 403
-    assert "error" in await calls.mcp("tools/call", {"name": "set_policy", "arguments": {}})
+    assert "error" in await calls.mcp("tools/call", {"name": "_admin.set_policy", "arguments": {}})
 
 
 async def test_policy_applies_to_python_rest_mcp_and_revocation(account):
@@ -153,7 +155,7 @@ async def test_policy_applies_to_python_rest_mcp_and_revocation(account):
     assert (await calls.policy(policy)).status_code == 200
     assert (await app.send_text(CHAT, "direct"))["id"] == 10
     response = await calls.mcp(
-        "tools/call", {"name": "send_text", "arguments": {"chat_id": CHAT, "text": "mcp"}}
+        "tools/call", {"name": "_account.send_text", "arguments": {"chat_id": CHAT, "text": "mcp"}}
     )
     assert response["result"].get("isError") is not True
     response = await http.post(
@@ -204,7 +206,7 @@ async def test_encrypted_session_survives_restart_and_logout_removes_authority(a
     assert saved["account_id"] == 7 and saved["session"]
     assert path.stat().st_mode & 0o777 == 0o600
     await app.on_shutdown()
-    await app.on_startup()
+    await start_application(app)
     assert (await app.get_status())["authorized"] is True
     assert (await app.get_messages(CHAT))["items"]
     response = await http.post(
@@ -346,13 +348,13 @@ async def test_provider_errors_are_sanitized_and_waits_do_not_retry(account):
 async def test_schema_and_routes_do_not_expose_login_or_credentials(account):
     _, http, _ = account
     response = await http.get(
-        "/personal/_meta/schema_json", headers={"Authorization": "Bearer owner"}
+        "/personal/_meta/api/schema_json", headers={"Authorization": "Bearer owner"}
     )
     assert response.status_code == 200
     paths = response.json()["paths"]
     assert "/_account/send_text" in paths and "/_admin/set_policy" in paths
     assert not any("login" in path or "session_path" in path for path in paths)
-    assert (await http.get("/personal/_meta/schema_json")).status_code in (401, 403)
+    assert (await http.get("/personal/_meta/api/schema_json")).status_code in (401, 403)
     for path in ("start_login", "complete_login", "_account/start_login", "_admin/complete_login"):
         response = await http.post(
             f"/personal/{path}", json={}, headers={"Authorization": "Bearer owner"}
@@ -383,9 +385,10 @@ async def test_example_grammar_resolves_credentials_and_authentication_routes(
     }.items():
         monkeypatch.setenv(key, value)
     server = AsgiServer(config=TelegramAccountConfiguration, storage=site_mounts(tmp_path))
+    await announce_ready(server)
     app = server.applications["personal"]
     with patch.object(app, "_factory", FakeTelegram):
-        await app.on_startup()
+        await start_application(app)
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=server), base_url="https://test"
         ) as client:
@@ -408,7 +411,7 @@ async def test_invalid_encryption_key_leaves_state_untouched(account):
     with pytest.raises(InvalidToken):
         store.open()
     assert path.read_bytes() == original
-    await app.on_startup()
+    await start_application(app)
 
 
 @pytest.mark.parametrize(
@@ -445,7 +448,7 @@ async def test_session_lease_released_even_when_shutdown_disconnect_fails(accoun
     with patch.object(original, "disconnect", side_effect=ConnectionError("offline")):
         with pytest.raises(ConnectionError):
             await app.on_shutdown()
-    await app.on_startup()
+    await start_application(app)
     assert (await app.get_status())["authorized"]
 
 
@@ -455,9 +458,9 @@ async def test_rejected_account_identity_does_not_replace_saved_state(account):
     original = app.session_path.read_bytes()
     with patch.object(FakeTelegram, "get_me", new=AsyncMock(return_value=None)):
         with pytest.raises(ValueError, match="personal account"):
-            await app.on_startup()
+            await start_application(app)
     assert app.session_path.read_bytes() == original
-    await app.on_startup()
+    await start_application(app)
 
 
 async def test_failed_login_code_keeps_credentials_local_and_can_retry(account):
@@ -498,19 +501,19 @@ async def test_mcp_history_workflow_keeps_chat_and_cursor_filters(account):
     await calls.policy(
         {"operations": ["get_chats", "get_messages"], "chats": {str(CHAT): ["read"]}}
     )
-    dialogs = await calls.mcp("tools/call", {"name": "get_chats", "arguments": {"limit": 1}})
+    dialogs = await calls.mcp("tools/call", {"name": "_account.get_chats", "arguments": {"limit": 1}})
     items = dialogs["result"]["structuredContent"]["items"]
     assert [item["id"] for item in items] == [CHAT]
     arguments = {"chat_id": items[0]["id"], "limit": 2, "since": "2026-10-02T00:00:00Z"}
-    first = await calls.mcp("tools/call", {"name": "get_messages", "arguments": arguments})
+    first = await calls.mcp("tools/call", {"name": "_account.get_messages", "arguments": arguments})
     page = first["result"]["structuredContent"]
     arguments["before_id"] = page["next_before_id"]
-    second = await calls.mcp("tools/call", {"name": "get_messages", "arguments": arguments})
+    second = await calls.mcp("tools/call", {"name": "_account.get_messages", "arguments": arguments})
     assert [
         item["id"] for item in page["items"] + second["result"]["structuredContent"]["items"]
     ] == [5, 4, 3, 2]
     arguments["chat_id"] = OTHER
-    denied = await calls.mcp("tools/call", {"name": "get_messages", "arguments": arguments})
+    denied = await calls.mcp("tools/call", {"name": "_account.get_messages", "arguments": arguments})
     assert denied["error"] == {"code": -32000, "message": "Not authorized"}
 
 
@@ -532,14 +535,14 @@ async def test_mcp_channel_administration_workflow_respects_owner_policy(account
         ("set_member_admin", {"chat_id": CHAT, "user_id": 9, "rights": ["pin_messages"]}),
         ("remove_member", {"chat_id": CHAT, "user_id": 8}),
     ]:
-        response = await calls.mcp("tools/call", {"name": operation, "arguments": arguments})
+        response = await calls.mcp("tools/call", {"name": f"_account.{operation}", "arguments": arguments})
         assert response["result"].get("isError") is not True, response
         assert response["result"]["structuredContent"]
     assert any(call[0] == "kick" for call in app.client.calls)
     await calls.policy({"operations": ["get_members"], "chats": {str(CHAT): ["read"]}})
     before = len(app.client.calls)
     denied = await calls.mcp(
-        "tools/call", {"name": "remove_member", "arguments": {"chat_id": CHAT, "user_id": 8}}
+        "tools/call", {"name": "_account.remove_member", "arguments": {"chat_id": CHAT, "user_id": 8}}
     )
     assert denied["error"] == {"code": -32000, "message": "Not authorized"}
     assert len(app.client.calls) == before
@@ -554,21 +557,21 @@ async def test_mcp_message_mutations_keep_ownership_checks(account):
     result = await calls.mcp(
         "tools/call",
         {
-            "name": "edit_message",
+            "name": "_account.edit_message",
             "arguments": {"chat_id": CHAT, "message_id": 4, "text": "Updated"},
         },
     )
     assert result["result"]["structuredContent"]["id"] == 4
     result = await calls.mcp(
         "tools/call",
-        {"name": "delete_messages", "arguments": {"chat_id": CHAT, "message_ids": [4]}},
+        {"name": "_account.delete_messages", "arguments": {"chat_id": CHAT, "message_ids": [4]}},
     )
     assert result["result"]["structuredContent"]["deleted_ids"] == [4]
     app.client.messages[0].out = False
     before = len([call for call in app.client.calls if call[0] == "delete"])
     denied = await calls.mcp(
         "tools/call",
-        {"name": "delete_messages", "arguments": {"chat_id": CHAT, "message_ids": [5]}},
+        {"name": "_account.delete_messages", "arguments": {"chat_id": CHAT, "message_ids": [5]}},
     )
     assert denied["error"] == {"code": -32000, "message": "Not authorized"}
     assert len([call for call in app.client.calls if call[0] == "delete"]) == before
@@ -614,11 +617,11 @@ async def test_transient_startup_failure_preserves_session_and_identity(account,
     method = "__call__" if stage == "authorization" else "get_me"
     with patch.object(FakeTelegram, method, new=AsyncMock(side_effect=failure)):
         with pytest.raises(type(failure)):
-            await app.on_startup()
+            await start_application(app)
         await app.on_shutdown()
     assert app.session_path.read_bytes() == original
     # Failed startup releases its lease and a later startup needs no new login.
-    await app.on_startup()
+    await start_application(app)
     assert (await app.get_status())["account"]["id"] == 7
     assert not any(call[0] == "login" for call in app.client.calls)
 
@@ -631,7 +634,7 @@ async def test_revoked_session_at_startup_clears_authorization(account):
         "__call__",
         new=AsyncMock(side_effect=errors.UnauthorizedError(None, "revoked")),
     ):
-        await app.on_startup()
+        await start_application(app)
     assert not (await app.get_status())["authorized"]
     saved = json.loads(Fernet(key.encode()).decrypt(app.session_path.read_bytes()))
     assert saved["session"] == "" and saved["account_id"] is None
@@ -700,7 +703,7 @@ async def test_unchanged_operations_and_restart_do_not_rewrite_encrypted_state(a
     await app.set_policy(app.policy)
     assert app.session_path.read_bytes() == original
     await app.on_shutdown()
-    await app.on_startup()
+    await start_application(app)
     assert app.session_path.read_bytes() == original
 
 
@@ -719,7 +722,7 @@ async def test_status_remains_available_while_telegram_operation_waits(account):
         try:
             await asyncio.wait_for(entered.wait(), 1)
             async with asyncio.timeout(1):
-                result = await AccountCalls(http).mcp("tools/call", {"name": "get_status"})
+                result = await AccountCalls(http).mcp("tools/call", {"name": "_account.get_status"})
             assert result["result"]["structuredContent"]["authorized"]
         finally:
             release.set()
@@ -766,7 +769,7 @@ async def test_session_changes_are_still_persisted_after_operation(account):
     assert app.session_path.read_bytes() != previous
     assert saved["session"] == app.client.session.save()
     await app.on_shutdown()
-    await app.on_startup()
+    await start_application(app)
     assert app.client.session.dc_id == 4
     assert (await app.get_status())["authorized"]
 
@@ -794,7 +797,7 @@ async def test_paging_dialogs_allows_retry_after_bounded_peer_lookup(account):
         with patch.object(app.client, "iter_dialogs", new=dialogs):
             calls = AccountCalls(http)
             response = await calls.mcp(
-                "tools/call", {"name": "get_messages", "arguments": {"chat_id": CHAT}}
+                "tools/call", {"name": "_account.get_messages", "arguments": {"chat_id": CHAT}}
             )
             assert "error" in response or response["result"].get("isError")
             page = await app.get_chats()
@@ -816,7 +819,7 @@ async def test_unknown_peer_returns_bad_request_after_exhausted_lookup(account):
 async def test_extended_tools_are_discovered_but_denied_by_default(account):
     app, http, _ = account
     tools = (await AccountCalls(http).mcp("tools/list"))["result"]["tools"]
-    names = {tool["name"] for tool in tools}
+    names = {tool["name"].removeprefix("_account.") for tool in tools}
     assert {"transcribe_message", "download_media", "send_media", "react_message", "mark_read",
             "archive_chat", "mute_chat", "pin_message", "block_contact", "set_profile",
             "get_contacts", "forward_message", "schedule_message", "get_scheduled_messages",
@@ -839,7 +842,7 @@ async def test_audio_transcription_uses_shared_engine_without_persisting_text(ac
     app.client.download_chunks = [b"au", b"dio"]
     engine = AsyncMock(return_value={"text": "Test transcript", "language": "it"})
     app.transcriber = SimpleNamespace(transcribe=engine)
-    response = await AccountCalls(http).mcp("tools/call", {"name": "transcribe_message",
+    response = await AccountCalls(http).mcp("tools/call", {"name": "_account.transcribe_message",
                       "arguments": {"chat_id": CHAT, "message_id": message.id}})
     assert response["result"]["structuredContent"]["text"] == "Test transcript"
     engine.assert_awaited_once_with(b"audio", "audio/ogg", "it")
@@ -995,17 +998,17 @@ async def test_approval_routes_filter_roles_and_record_actual_actor(account):
     await calls.policy({"operations": ["*"], "chats": {str(CHAT): ["read", "write"]}})
     operator = await calls.mcp("tools/list")
     owner = await calls.mcp("tools/list", token="owner")
-    assert not {"decide_message", "get_audit_log"} & {t["name"] for t in operator["result"]["tools"]}
-    assert {"decide_message", "get_audit_log"} <= {t["name"] for t in owner["result"]["tools"]}
-    response = await calls.mcp("tools/call", {"name": "request_message", "arguments": {
+    assert not {"decide_message", "get_audit_log"} & {t["name"].removeprefix("_account.") for t in operator["result"]["tools"]}
+    assert {"decide_message", "get_audit_log"} <= {t["name"].removeprefix("_account.") for t in owner["result"]["tools"]}
+    response = await calls.mcp("tools/call", {"name": "_account.request_message", "arguments": {
         "chat_id": CHAT, "text": "private queued text"}})
     job = response["result"]["structuredContent"]
     assert job["state"] == "pending" and job["actor"] == "Bearer operator"
     assert not any(c[0] == "send" for c in app.client.calls)
-    denied = await calls.mcp("tools/call", {"name": "decide_message", "arguments": {
+    denied = await calls.mcp("tools/call", {"name": "_account.decide_message", "arguments": {
         "request_id": job["id"], "decision": "approve"}})
     assert "error" in denied or denied["result"].get("isError")
-    approved = await calls.mcp("tools/call", {"name": "decide_message", "arguments": {
+    approved = await calls.mcp("tools/call", {"name": "_account.decide_message", "arguments": {
         "request_id": job["id"], "decision": "approve"}}, token="owner")
     final = approved["result"]["structuredContent"]
     assert final["state"] == "submitted" and final["message_id"] == 10
@@ -1030,7 +1033,7 @@ async def test_approval_first_decision_wins_and_restart_does_not_resend(account)
     sends = [c for c in app.client.calls if c[0] == "send"]
     assert len(sends) == 1
     await app.on_shutdown()
-    await app.on_startup()
+    await start_application(app)
     result = await app.decide_message(job["id"], "approve")
     assert result["state"] == "submitted"
     assert not any(c[0] == "send" for c in app.client.calls)
@@ -1063,7 +1066,7 @@ async def test_approval_uncertain_send_and_interrupted_restart(account):
     second = await app.request_message(CHAT, "interrupted")
     app.journal.update_job(second, state="sending")
     await app.on_shutdown()
-    await app.on_startup()
+    await start_application(app)
     assert (await app.decide_message(second["id"], "approve"))["state"] == "unconfirmed"
     assert not any(c[0] == "send" for c in app.client.calls)
     assert "private provider failure" not in json.dumps(await app.get_audit_log())
@@ -1106,7 +1109,7 @@ async def test_events_receive_edit_delete_filter_and_replay_after_restart(accoun
     assert all(e["chat_id"] == CHAT for e in first["items"])
     assert first["has_more"] is True and not first["retention_gap"]
     await app.on_shutdown()
-    await app.on_startup()
+    await start_application(app)
     rest = await app.get_events(after_id=first["next_after_id"])
     assert [e["kind"] for e in rest["items"]] == ["message_deleted"]
     assert "not journalled" not in json.dumps(rest)
@@ -1180,7 +1183,7 @@ async def test_events_from_replaced_client_are_ignored_and_callback_failure_visi
     await AccountCalls(http).policy({"operations": ["*"], "chats": {str(CHAT): ["read"]}})
     old_client = app.client
     await app.on_shutdown()
-    await app.on_startup()
+    await start_application(app)
     event = events.MessageDeleted.Event([99], peer=types.PeerChannel(100))
     event._client = old_client
     await app._record_event(event)
@@ -1233,10 +1236,10 @@ async def test_corrupt_journal_fails_startup_preserving_session(account):
     session = app.session_path.read_bytes()
     path.write_bytes(b"corrupt")
     with pytest.raises(InvalidToken):
-        await app.on_startup()
+        await start_application(app)
     assert app.session_path.read_bytes() == session
     path.write_bytes(original)
-    await app.on_startup()
+    await start_application(app)
     assert (await app.get_status())["authorized"]
     assert len((await app.get_message_requests())["items"]) == 1
 

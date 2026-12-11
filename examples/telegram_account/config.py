@@ -17,27 +17,28 @@
 import hmac
 
 from genro_bag.resolvers import EnvResolver
-from genro_routes import route
 
-from kajenn import RoutedApplication
+from kajenn import AuthApplicationBase
 from kajenn.config.templates import CONFIGURATION_TEMPLATES
 from kajenn.exceptions import HTTPUnauthorized
 from kajenn.response import Response
 from kajenn_bot_application import TelegramAccountApplication
 
 
-class AccountIdentity(RoutedApplication):
+class AccountIdentity(AuthApplicationBase):
     """Example local tokens: operator cannot modify policy or revoke the device."""
 
-    @route()
-    def check(self, credential: str = "", channel: str = "") -> dict:
+    def verify_credential(self, credential: str) -> dict:
         for name, tags in (
             ("owner", ["admin", "telegram_account"]),
             ("operator", ["telegram_account"]),
         ):
             token = self.config(f"parameters.{name}_token", default=None)
             if token and hmac.compare_digest(credential, f"Bearer {token}"):
-                return {"identity": name, "tags": tags, "data": {}}
+                return {
+                    "identity": name, "group": None, "tags": tags,
+                    "data": {}, "valid_until": None,
+                }
         raise HTTPUnauthorized("invalid account application credential")
 
     async def __call__(self, scope, receive, send):
@@ -60,14 +61,9 @@ class TelegramAccountConfiguration(CONFIGURATION_TEMPLATES["default"]):
             encryption_key=EnvResolver("KAJENN_TELEGRAM_ACCOUNT_KEY"),
             policy={"operations": [], "chats": {}},
         )
-        identity = apps.application(code="identity", app_class=AccountIdentity)
+        identity = apps.application(code="_auth", app_class=AccountIdentity)
         identity.parameters(
             owner_token=EnvResolver("KAJENN_TELEGRAM_OWNER_TOKEN"),
             operator_token=EnvResolver("KAJENN_TELEGRAM_OPERATOR_TOKEN"),
         )
-        self.channels_section(cfg)
 
-    def channels_section(self, cfg):
-        channels = cfg.channels()
-        channels.channel(name="rest", authentication_route="/identity/check")
-        channels.channel(name="mcp", authentication_route="/identity/check")

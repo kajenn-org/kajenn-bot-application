@@ -12,6 +12,8 @@ examples, response envelopes, partial history, scheduling and failure handling.
 The signatures below use Python notation to show types and defaults; pass a JSON
 object of named arguments to MCP, omitting optional arguments to use defaults.
 All return dictionaries, wrapped by MCP in its tool-result envelope.
+The MCP tool name of each entry is ``_account.<name>``, for example
+``_account.archive_chat``. The REST path is ``/<mount>/_account/<name>``.
 
 The avatar role is required at discovery and invocation. Except for the three
 administrative policy/audit tools, the persistent policy must also grant the tool

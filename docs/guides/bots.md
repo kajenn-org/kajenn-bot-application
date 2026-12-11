@@ -70,7 +70,7 @@ deployments.
 
 ## Package boundary
 
-`kajenn-bot-application` depends on `kajenn>=0.3.0`. The server provides routing,
+`kajenn-bot-application` depends on `kajenn>=0.10.1`. The server provides routing,
 configuration, task scheduling and storage services. The bot package owns provider
 integration and bot conversation behavior. Its release number is independent of
 the server's; kajenn does not import or install it.
@@ -80,8 +80,9 @@ Start with [getting started](../getting-started.md), then
 
 ## Administration
 
-`BotBaseApplication` inherits kajenn's `McpOpenApiApplication`. Each provider mounts
-its own administrative routing class at `/_admin`, shared with the `/_mcp` endpoint.
+`BotBaseApplication` inherits kajenn's `RoutedApplication`. Each provider attaches
+its own administrative routing class on the branch `_admin`. The same routes are
+MCP tools on the `_meta/mcp` endpoint.
 These routes call application APIs directly and require the hosting server's
 `admin` role. They do not invoke the registered bot's command router. See
 [administration](administration.md) for authentication, registration catalogs and

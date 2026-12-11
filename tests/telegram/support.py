@@ -25,6 +25,7 @@ from examples.telegram_bot import DemoBot
 from kajenn import AsgiServer, RoutedApplication
 from kajenn_bot_application.telegram import TelegramBotApplication
 from kajenn.tasks import WORKER_ID
+from tests.lifecycle_support import announce_ready
 from tests.storage_support import site_mounts
 
 
@@ -157,6 +158,7 @@ async def setup(tmp_path):
         ],
         storage=site_mounts(tmp_path),
     )
+    await announce_ready(server)
     yield server, server.applications["telegram"], api
     await client.aclose()
 

@@ -20,8 +20,7 @@ from datetime import datetime, timedelta, timezone
 import httpx
 import pytest
 from cryptography.fernet import Fernet
-from genro_routes import route
-from kajenn import AsgiServer, McpOpenApiApplication, RoutedApplication
+from kajenn import AsgiServer, AuthApplicationBase, RoutedApplication
 from kajenn.exceptions import HTTPUnauthorized
 from kajenn.config.templates import CONFIGURATION_TEMPLATES
 
@@ -32,17 +31,19 @@ from kajenn_bot_application import TelegramBotApplication, WhatsAppBotApplicatio
 from tests.storage_support import site_mounts
 from tests.telegram.support import TelegramAPI, drain, webhook
 from tests.whatsapp.support import GraphAPI
+from tests.lifecycle_support import announce_ready, start_application
 
 
-class Identity(RoutedApplication):
-    @route()
-    def check(self, credential: str = "", channel: str = "") -> dict:
+class Identity(AuthApplicationBase):
+    def verify_credential(self, credential: str) -> dict:
         if credential not in ("Bearer administrator", "Bearer reader"):
             raise HTTPUnauthorized("invalid credential")
         return {
             "identity": credential,
+            "group": None,
             "tags": ["admin"] if credential == "Bearer administrator" else ["reader"],
             "data": {},
+            "valid_until": None,
         }
 
 
@@ -58,14 +59,15 @@ class Administration:
     async def mcp(self, method, params=None, credential="administrator"):
         headers = {"Authorization": f"Bearer {credential}"} if credential else {}
         response = await self.client.post(
-            "/bots/_mcp", headers=headers,
+            "/bots/_meta/mcp", headers=headers,
             json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params or {}},
         )
         assert response.status_code == 200, response.text
         return response.json()
 
     async def call(self, name, arguments=None, credential="administrator"):
-        return await self.mcp("tools/call", {"name": name, "arguments": arguments or {}}, credential)
+        tool = f"_admin.{name}"
+        return await self.mcp("tools/call", {"name": tool, "arguments": arguments or {}}, credential)
 
     @property
     def sends(self):
@@ -91,13 +93,13 @@ async def admin(request, tmp_path):
             options["api_version"] = "v25.0"
         server = AsgiServer(
             applications=[(DemoRegistry, {"code": "registry"}),
-                          (Identity, {"code": "identity"}), (app_class, options)],
+                          Identity, (app_class, options)],
             storage=site_mounts(tmp_path), storage_key=Fernet.generate_key().decode(),
-            channels={name: {"authentication_route": "/identity/check"} for name in ("rest", "mcp")},
             plugins={"openapi": True},
         )
         app = server.applications["bots"]
-        await app.on_startup()
+        await announce_ready(server)
+        await start_application(app)
         registration = {"code": "alpha", "bot_class": bot_class, "token": "1:secret"}
         if not telegram:
             registration.update(phone_number_id="1001", business_account_id="900")
@@ -114,9 +116,11 @@ async def admin(request, tmp_path):
 
 
 async def test_admin_tools_are_provider_specific_and_exclude_bots_and_tasks(admin):
-    assert isinstance(admin.app, McpOpenApiApplication)
+    assert isinstance(admin.app, RoutedApplication)
     response = await admin.mcp("tools/list")
-    tools = {tool["name"]: tool for tool in response["result"]["tools"]}
+    names = [tool["name"] for tool in response["result"]["tools"]]
+    assert all(name.startswith("_admin.") for name in names)
+    tools = {tool["name"].removeprefix("_admin."): tool for tool in response["result"]["tools"]}
     assert {"list_bots", "get_bot_registration", "register_bot", "activate_bot", "send_message",
             "send_announcement", "create_conversation", "close_conversation",
             "schedule_reminder", "cancel_reminder"} <= tools.keys()
@@ -179,7 +183,7 @@ async def test_registration_uses_only_configured_classes_and_returns_metadata(ad
 
 async def test_openapi_documents_admin_routes_and_hides_task_routes(admin):
     response = await admin.client.get(
-        "/bots/_meta/schema_json", headers={"Authorization": "Bearer administrator"}
+        "/bots/_meta/api/schema_json", headers={"Authorization": "Bearer administrator"}
     )
     assert response.status_code == 200, response.text
     paths = response.json()["paths"]
@@ -187,11 +191,11 @@ async def test_openapi_documents_admin_routes_and_hides_task_routes(admin):
     assert all(path.startswith("/_admin/") for path in paths)
     assert "post" in paths["/_admin/send_message"]
     tools = (await admin.mcp("tools/list"))["result"]["tools"]
-    assert set(paths) == {f"/_admin/{tool['name']}" for tool in tools}
+    assert set(paths) == {"/" + tool["name"].replace(".", "/") for tool in tools}
     for path in ("deliver_update", "deliver_reminder", "deliver_announcement"):
         assert (await admin.client.post(f"/bots/{path}", json={})).status_code == 404
         assert "error" in await admin.call(path)
-    assert (await admin.client.get("/bots/_meta/schema_json")).status_code in (401, 403)
+    assert (await admin.client.get("/bots/_meta/api/schema_json")).status_code in (401, 403)
 
 
 async def test_conversations_and_reminders_use_the_application_persistence(admin):
@@ -235,7 +239,7 @@ async def test_telegram_webhook_and_admin_endpoints_coexist(setup):
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=server), base_url="https://example.com"
     ) as client:
-        response = await client.post("/telegram/_mcp", json={
+        response = await client.post("/telegram/_meta/mcp", json={
             "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {},
         })
     assert response.status_code == 200

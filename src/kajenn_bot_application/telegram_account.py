@@ -12,22 +12,33 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""A personal Telegram account, mounted separately from bot applications.
+"""Personal Telegram accounts, mounted separately from bot applications.
 
-One process owns the encrypted local session and policy. Login is a trusted local
+The single-account mode owns one encrypted session. Login is a trusted local
 Python operation, never a REST/MCP tool. Operational routes require the server's
 telegram_account role; policy changes and revocation require admin and are REST
-only. Every provider operation checks the same operation and chat grants, even
-when called from Python. Empty grants deny access. A policy may explicitly grant
-all operations and chats. Telegram's own permissions remain authoritative.
+only.
+
+The multi-account mode owns one encrypted session for each authenticated member.
+Each call uses the session of the caller; no route selects another session.
+Members log in to their own session through REST routes only, so codes and
+passwords never pass through an MCP client. The site policy is the ceiling of
+each member policy. A member may only reduce their grants; an administrator may
+set a different ceiling for one member. Administrators revoke sessions and read
+audit records, but have no route to the messages of a member.
+
+Every provider operation checks the same operation and chat grants, even when
+called from Python. Empty grants deny access. A policy may explicitly grant all
+operations and chats. Telegram's own permissions remain authoritative.
 
 MTProto uses a connected client, with no webhook or application polling loop.
 History and member reads are bounded and paginated. Provider operations are
-serialized with policy and lifecycle changes; status reads never wait for them.
-Startup preserves stored authorization on transient errors. Encrypted state is
-written only when its contents change. Tools send supplied document
-bytes, never arbitrary server files. The calling client owns user confirmation;
-the server enforces configured grants and offers explicit approval for queued texts.
+serialized per session with policy and lifecycle changes; status reads never
+wait for them. Startup preserves stored authorization on transient errors.
+Encrypted state is written only when its contents change. Tools send supplied
+document bytes, never arbitrary server files. The calling client owns user
+confirmation; the server enforces configured grants and offers explicit approval
+for queued texts.
 """
 
 from __future__ import annotations
@@ -38,6 +49,8 @@ import binascii
 import copy
 import io
 import re
+import time
+from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
@@ -50,13 +63,19 @@ from telethon import TelegramClient, errors, events, functions, types, utils
 from telethon.sessions import StringSession
 
 from kajenn.application import ApplicationGrammar
-from kajenn.applications.mcp import McpOpenApiApplication
 from kajenn.exceptions import HTTPBadRequest, HTTPException, HTTPForbidden
 from kajenn.response import Response
+from kajenn.routed_application import RoutedApplication
 from .transcription import _LocalTranscriber
-from .account_store import _AccountStore
+from .account_store import _AccountStore, _index_store, _member_store
 from .account_journal import _AccountJournal
-from .account_routes import _AccountOperations, _AccountAdministration
+from .account_session import _AccountSession
+from .account_routes import (
+    _AccountOperations,
+    _AccountAdministration,
+    _AccountMemberAdministration,
+    _AccountSelfService,
+)
 
 # Chat grant required by each operation; None marks an account-wide operation.
 ACCOUNT_OPERATIONS = {
@@ -113,22 +132,39 @@ DOCUMENT_LIMIT = 5 * 1024 * 1024
 PEER_LOOKUP_LIMIT = 100
 
 
+LOGIN_LIMIT = 5
+LOGIN_WINDOW = 3600
+LOGIN_TIMEOUT = 600
+PHONE_PATTERN = re.compile(r"\+[0-9]{6,15}")
+TAG_PATTERN = re.compile(r"[A-Za-z0-9_.-]+")
+DEFAULTS = {"mode": "single", "member_tag": "telegram_account", "max_accounts": 50}
+EMPTY_POLICY = {"operations": [], "chats": {}}
+
+
 class _AccountGrammar(ApplicationGrammar):
     @element(sub_tags="", node_label="telegram_account")
     def telegram_account(
         self,
         api_id: int | BagResolver,
         api_hash: str | BagResolver,
-        session_path: str | BagResolver,
         encryption_key: str | BagResolver,
+        session_path: str | BagResolver | None = None,
         policy: dict | None = None,
         transcription_model: str | BagResolver | None = None,
+        mode: str | None = None,
+        sessions_path: str | BagResolver | None = None,
+        member_tag: str | None = None,
+        max_accounts: int | None = None,
     ) -> None:
-        """Local account credentials, encrypted state and initial operation/chat grants."""
+        """Credentials, encrypted state and initial operation/chat grants.
+
+        The single-account mode uses session_path. The multi-account mode uses
+        sessions_path, member_tag and max_accounts; policy is the site ceiling.
+        """
 
 
-class TelegramAccountApplication(McpOpenApiApplication):
-    """Own one personal Telegram session with policy-checked REST/MCP operations."""
+class TelegramAccountApplication(RoutedApplication):
+    """Own personal Telegram sessions with policy-checked REST/MCP operations."""
 
     grammar = _AccountGrammar
 
@@ -143,6 +179,10 @@ class TelegramAccountApplication(McpOpenApiApplication):
         client_factory=TelegramClient,
         transcriber=None,
         transcription_model=None,
+        mode=None,
+        sessions_path=None,
+        member_tag=None,
+        max_accounts=None,
         **kwargs,
     ):
         self._settings = dict(
@@ -152,32 +192,52 @@ class TelegramAccountApplication(McpOpenApiApplication):
             encryption_key=encryption_key,
             policy=policy,
             transcription_model=transcription_model,
+            mode=mode,
+            sessions_path=sessions_path,
+            member_tag=member_tag,
+            max_accounts=max_accounts,
         )
         self.transcriber = transcriber
         self._factory = client_factory
-        self._client = None
-        self._store = None
-        self._saved_state = None
-        self._policy = {"operations": [], "chats": {}}
-        self._account = None
-        self._authorized = False
-        self._phone = None
-        self._phone_code_hash = None
-        self._password_pending = False
-        self._lock = asyncio.Lock()
-        self.journal = None
+        self._sessions: dict[str | None, _AccountSession] = {}
+        self._index = None
+        self._failed: dict[str, str] = {}
+        self._started = False
+        self._routes_installed = False
+        self._lifecycle = asyncio.Lock()
         self.scope_context = ContextVar("telegram_account_scope", default=None)
-        self.event_errors = 0
-        self.unscoped_deletions = 0
-        kwargs.setdefault("mcp_name_segment", "_mcp")
-        kwargs.setdefault("api_name", "_account")
-        super().__init__(routing_class=_AccountOperations(self), **kwargs)
-        self.route.add_branches({"name": "_admin", "instance": _AccountAdministration(self)})
+        self.member_context = ContextVar("telegram_account_member", default=None)
+        self.operations = _AccountOperations(self)
+        super().__init__(**kwargs)
+        self.route.add_branches({"name": "_account", "instance": self.operations})
         self.route.router_at_path("_meta").auth.configure(rule="admin|telegram_account")
 
     def _setting(self, name):
         value = self._settings[name]
-        return value if value is not None else self.config(f"telegram_account.{name}", default=None)
+        if value is None:
+            value = self.config(f"telegram_account.{name}", default=None)
+        return DEFAULTS.get(name) if value is None else value
+
+    @property
+    def multi(self) -> bool:
+        mode = self._setting("mode")
+        if mode not in ("single", "multi"):
+            raise ValueError("telegram_account.mode must be single or multi")
+        return mode == "multi"
+
+    @property
+    def member_tag(self) -> str:
+        tag = self._setting("member_tag")
+        if not isinstance(tag, str) or not TAG_PATTERN.fullmatch(tag):
+            raise ValueError("telegram_account.member_tag must be one tag name")
+        return tag
+
+    @property
+    def max_accounts(self) -> int:
+        value = self._setting("max_accounts")
+        if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
+            raise ValueError("telegram_account.max_accounts must be a positive integer")
+        return value
 
     @property
     def session_path(self) -> Path:
@@ -187,28 +247,88 @@ class TelegramAccountApplication(McpOpenApiApplication):
         return Path(value).expanduser().absolute()
 
     @property
-    def client(self):
-        if self._client is None:
+    def sessions_path(self) -> Path:
+        value = self._setting("sessions_path")
+        if not value:
+            raise ValueError("telegram_account.sessions_path is required in the multi-account mode")
+        return Path(value).expanduser().absolute()
+
+    @property
+    def identity(self) -> str | None:
+        """The member identity of the current call; None in the single-account mode."""
+        if not self.multi:
+            return None
+        identity = self.member_context.get()
+        if identity is None:
+            scope = self.scope_context.get()
+            avatar = scope.get("auth") if scope is not None else None
+            identity = str(avatar.identity) if avatar is not None else None
+        if not identity:
+            raise HTTPForbidden("the multi-account mode requires an authenticated member")
+        return identity
+
+    @contextmanager
+    def member(self, identity: str):
+        """Act as one member from trusted Python code in the multi-account mode."""
+        if not self.multi:
+            raise RuntimeError("member identities exist only in the multi-account mode")
+        if not isinstance(identity, str) or not identity:
+            raise ValueError("identity must be a nonempty string")
+        token = self.member_context.set(identity)
+        try:
+            yield self
+        finally:
+            self.member_context.reset(token)
+
+    @property
+    def session(self) -> _AccountSession:
+        """The session of the current caller."""
+        if not self._started:
             raise RuntimeError("account application has not started")
-        return self._client
+        identity = self.identity
+        session = self._sessions.get(identity)
+        if session is None:
+            if identity in self._failed:
+                raise HTTPException(
+                    503, "the Telegram session of this member did not open; start the login "
+                    "again or ask an administrator to delete the session")
+            raise HTTPException(409, "personal Telegram account requires login")
+        return session
+
+    @property
+    def client(self):
+        client = self.session.client
+        if client is None:
+            raise RuntimeError("account application has not started")
+        return client
 
     @property
     def policy(self) -> dict[str, Any]:
-        return copy.deepcopy(self._policy)
+        return copy.deepcopy(self.session.policy)
 
     @property
     def store(self):
-        if self._store is None:
-            raise RuntimeError("account storage is not open")
-        return self._store
+        return self.session.store
+
+    @property
+    def journal(self):
+        return self.session.journal
 
     @property
     def lock(self):
-        return self._lock
+        return self.session.lock
+
+    @property
+    def event_errors(self) -> int:
+        return self.session.event_errors
+
+    @property
+    def unscoped_deletions(self) -> int:
+        return self.session.unscoped_deletions
 
     async def __call__(self, scope, receive, send):
         segment = scope["path"].strip("/").partition("/")[0]
-        if segment in (self.api_name, "_admin") and scope.get("method") != "POST":
+        if segment in ("_account", "_admin", "_self") and scope.get("method") != "POST":
             await Response("Method Not Allowed", status_code=405, headers={"Allow": "POST"})(
                 scope, receive, send
             )
@@ -229,12 +349,33 @@ class TelegramAccountApplication(McpOpenApiApplication):
 
     @property
     def account_id(self):
-        return self._account["id"] if self._account else None
+        account = self.session.account
+        return account["id"] if account else None
+
+    def _install_routes(self):
+        """Mount the administration surface of the configured mode, once."""
+        if self._routes_installed:
+            return
+        if self.multi:
+            tag = self.member_tag
+            own = _AccountSelfService(self)
+            self.route.add_branches([
+                {"name": "_admin", "instance": _AccountMemberAdministration(self)},
+                {"name": "_self", "instance": own},
+            ])
+            for router in (self.operations.route, own.route):
+                names = ",".join(router.nodes(forbidden=True)["entries"])
+                router.auth.configure(rule=tag, _target=names)
+            self.route.router_at_path("_meta").auth.configure(rule=f"admin|{tag}")
+        else:
+            self.route.add_branches({"name": "_admin", "instance": _AccountAdministration(self)})
+        self._routes_installed = True
 
     async def on_startup(self):
-        async with self.lock:
-            if self._client is not None:
+        async with self._lifecycle:
+            if self._started:
                 return
+            self._install_routes()
             if self.transcriber is None and self._setting("transcription_model"):
                 self.transcriber = _LocalTranscriber(self._setting("transcription_model"))
             api_id, api_hash = self._setting("api_id"), self._setting("api_hash")
@@ -248,69 +389,127 @@ class TelegramAccountApplication(McpOpenApiApplication):
             key = self._setting("encryption_key")
             if not key:
                 raise ValueError("telegram_account.encryption_key is required")
-            self._store = _AccountStore(self.session_path, key)
-            saved = self.store.open()
-            self._saved_state = copy.deepcopy(saved)
-            self._authorized = False
-            self._account = None
-            try:
-                self._policy = self._validate_policy(
-                    saved["policy"]
-                    if saved
-                    else (self._setting("policy") or {"operations": [], "chats": {}})
-                )
-                self._client = self._new_client(saved["session"] if saved else "")
-                await self.client.connect()
-                # Telethon's convenience probe hides every RPCError, including
-                # flood waits and server failures. Only a 401 invalidates a session.
-                try:
-                    await self.client(functions.updates.GetStateRequest())
-                except errors.UnauthorizedError:
-                    self._authorized = False
-                else:
-                    self._authorized = True
-                if self._authorized:
-                    me = await self.client.get_me()
-                    if me is None or me.bot or (saved and saved.get("account_id") != me.id):
-                        raise ValueError(
-                            "session does not belong to the configured personal account"
-                        )
-                    self._account = self._person(me)
-                self.journal = _AccountJournal(
-                    self.session_path.with_name(self.session_path.name + ".journal.enc"), key)
-                self.journal.open()
-                self._save()
-            except BaseException:
-                try:
-                    if self._client is not None:
-                        await self.client.disconnect()
-                finally:
-                    if self.journal is not None:
-                        self.journal.close()
-                        self.journal = None
-                    self._client = None
-                    self._authorized = False
-                    self._account = None
-                    self.store.close()
-                    self._store = None
-                raise
+            if self.multi:
+                await self._open_members(key)
+            else:
+                session = _AccountSession(None, self.session_path, key)
+                await self._open_session(session)
+                self._sessions[None] = session
+            self._started = True
 
-    async def on_shutdown(self):
-        async with self.lock:
-            if self._client is not None:
+    async def _open_members(self, key):
+        self.max_accounts  # noqa: B018 - validate the setting before any state opens
+        path, index_key = _index_store(self.sessions_path, key)
+        self._index = _AccountStore(path, index_key)
+        saved = self._index.open()
+        try:
+            for identity in saved["identities"] if saved else []:
+                session = self._new_session(identity)
                 try:
-                    self._save()
+                    await self._open_session(session)
+                except Exception as exc:
+                    # The state of one member must not stop the other members.
+                    self._failed[identity] = type(exc).__name__
+                    continue
+                self._sessions[identity] = session
+        except BaseException:
+            try:
+                await self._release_sessions()
+            finally:
+                self._index.close()
+                self._index = None
+            raise
+
+    def _new_session(self, identity):
+        path, key = _member_store(self.sessions_path, self._setting("encryption_key"), identity)
+        return _AccountSession(identity, path, key)
+
+    async def _open_session(self, session):
+        session.store = _AccountStore(session.path, session.key)
+        saved = session.store.open()
+        session.saved_state = copy.deepcopy(saved)
+        session.authorized = False
+        session.account = None
+        try:
+            if saved and saved.get("identity") != session.identity:
+                raise ValueError("session state belongs to another member")
+            if saved and saved.get("ceiling") is not None:
+                session.ceiling = self._validate_policy(saved["ceiling"])
+            policy = self._validate_policy(saved["policy"] if saved else self._site_policy())
+            if session.identity is not None and not self._within(policy, self._ceiling(session)):
+                # A lower site ceiling removes stale grants; deny until the member sets new ones.
+                policy = copy.deepcopy(EMPTY_POLICY)
+            session.policy = policy
+            session.client = self._new_client(saved["session"] if saved else "")
+            await session.client.connect()
+            # Telethon's convenience probe hides every RPCError, including
+            # flood waits and server failures. Only a 401 invalidates a session.
+            try:
+                await session.client(functions.updates.GetStateRequest())
+            except errors.UnauthorizedError:
+                session.authorized = False
+            else:
+                session.authorized = True
+            if session.authorized:
+                me = await session.client.get_me()
+                if me is None or me.bot or (saved and saved.get("account_id") != me.id):
+                    raise ValueError(
+                        "session does not belong to the configured personal account"
+                    )
+                session.account = self._person(me)
+            session.journal = _AccountJournal(session.journal_path, session.key)
+            session.journal.open()
+            self._save(session)
+        except BaseException:
+            await self._release(session)
+            raise
+
+    async def _release(self, session):
+        try:
+            if session.client is not None:
+                await session.client.disconnect()
+        finally:
+            if session.journal is not None:
+                session.journal.close()
+                session.journal = None
+            session.client = None
+            session.authorized = False
+            session.account = None
+            if session.store is not None:
+                session.store.close()
+                session.store = None
+            session.clear_login()
+
+    async def _release_sessions(self, save=False):
+        failures = []
+        for session in list(self._sessions.values()):
+            async with session.lock:
+                try:
+                    if save:
+                        self._save(session)
+                except BaseException as exc:
+                    failures.append(exc)
                 finally:
                     try:
-                        await self.client.disconnect()
-                    finally:
-                        self._client = None
-                        if self.journal is not None:
-                            self.journal.close()
-                            self.journal = None
-                        self.store.close()
-                        self._store = None
-                        self._clear_login()
+                        await self._release(session)
+                    except BaseException as exc:
+                        failures.append(exc)
+        self._sessions = {}
+        if failures:
+            raise failures[0]
+
+    async def on_shutdown(self):
+        async with self._lifecycle:
+            if not self._started:
+                return
+            self._started = False
+            self._failed = {}
+            try:
+                await self._release_sessions(save=True)
+            finally:
+                if self._index is not None:
+                    self._index.close()
+                    self._index = None
 
     def _new_client(self, session=""):
         client = self._factory(
@@ -329,76 +528,149 @@ class TelegramAccountApplication(McpOpenApiApplication):
         client.add_event_handler(self._record_event, events.MessageDeleted())
         return client
 
-    def _save(self, policy=None):
+    def _save(self, session, policy=None):
         state = {
-            "session": self.client.session.save() if self._authorized else "",
-            "account_id": self._account["id"] if self._account else None,
-            "policy": policy if policy is not None else self.policy,
+            "session": session.client.session.save() if session.authorized else "",
+            "account_id": session.account["id"] if session.account else None,
+            "policy": policy if policy is not None else copy.deepcopy(session.policy),
         }
-        if state != self._saved_state:
-            self.store.save(state)
-            self._saved_state = copy.deepcopy(state)
+        if session.identity is not None:
+            state["identity"] = session.identity
+            state["ceiling"] = copy.deepcopy(session.ceiling)
+        if state != session.saved_state:
+            session.store.save(state)
+            session.saved_state = copy.deepcopy(state)
 
-    def _clear_login(self):
-        self._phone = self._phone_code_hash = None
-        self._password_pending = False
+    async def _login_session(self):
+        """The session of the caller; the multi-account mode creates it on first login."""
+        if not self.multi:
+            return self.session
+        identity = self.identity
+        async with self._lifecycle:
+            if not self._started:
+                raise RuntimeError("account application has not started")
+            session = self._sessions.get(identity)
+            if session is not None:
+                return session
+            if identity in self._failed:
+                # A new login retries a session that did not open at startup.
+                session = self._new_session(identity)
+                try:
+                    await self._open_session(session)
+                except Exception as exc:
+                    self._failed[identity] = type(exc).__name__
+                    raise HTTPException(
+                        503, "the Telegram session of this member did not open; ask an "
+                        "administrator to delete the session") from None
+                del self._failed[identity]
+                self._sessions[identity] = session
+                return session
+            if len(self._sessions) + len(self._failed) >= self.max_accounts:
+                raise HTTPException(409, "the site reached its maximum number of Telegram accounts")
+            session = self._new_session(identity)
+            await self._open_session(session)
+            try:
+                self._save_index(identity)
+            except BaseException:
+                await self._release(session)
+                raise
+            self._sessions[identity] = session
+            return session
+
+    def _save_index(self, added=None):
+        """Write the identities of all member sessions, open or failed, to the index."""
+        identities = set(self._sessions) | set(self._failed)
+        if added is not None:
+            identities.add(added)
+        self._index.save({"identities": sorted(identities)})
+
+    def _check_phone(self, phone):
+        if not isinstance(phone, str) or not PHONE_PATTERN.fullmatch(phone):
+            raise HTTPBadRequest("phone must use the international format, for example +39123456789")
+
+    def _limit_login(self, session):
+        now = time.monotonic()
+        session.login_requests = [t for t in session.login_requests if now - t < LOGIN_WINDOW]
+        if len(session.login_requests) >= LOGIN_LIMIT:
+            retry = int(LOGIN_WINDOW - (now - session.login_requests[0])) + 1
+            raise HTTPException(
+                429,
+                f"too many login requests; retry after {retry} seconds",
+                headers=[(b"retry-after", str(retry).encode())],
+            )
+        session.login_requests.append(now)
 
     async def start_login(self, phone: str) -> dict:
-        """Request a login code locally; no credential is returned or exposed as a tool."""
-        async with self.lock:
-            if self._authorized:
+        """Request a login code for the session of the caller; no credential is returned."""
+        if self.multi:
+            # Validate before the first login of a member creates any state.
+            self._check_phone(phone)
+        session = await self._login_session()
+        async with session.lock:
+            if session.authorized:
                 raise HTTPBadRequest("revoke the existing session before changing account")
-            self._clear_login()
-            await self.client.disconnect()
-            self._client = self._new_client()
-            await self.client.connect()
+            if self.multi:
+                self._limit_login(session)
+            session.clear_login()
+            await session.client.disconnect()
+            session.client = self._new_client()
+            await session.client.connect()
             try:
-                result = await self.client.send_code_request(phone)
+                result = await session.client.send_code_request(phone)
             except errors.RPCError as exc:
                 raise HTTPBadRequest(f"Telegram login failed: {type(exc).__name__}") from None
-            self._phone, self._phone_code_hash = phone, result.phone_code_hash
+            session.phone, session.phone_code_hash = phone, result.phone_code_hash
+            session.login_started = time.monotonic()
             return {"state": "code_required"}
 
     async def complete_login(self, *, code: str | None = None, password: str | None = None) -> dict:
-        """Complete local code/2FA login and persist the encrypted session."""
-        async with self.lock:
-            if not self._phone or (password is not None and not self._password_pending):
+        """Complete code/2FA login and persist the encrypted session of the caller."""
+        session = self.session
+        async with session.lock:
+            if not session.phone or (password is not None and not session.password_pending):
                 raise HTTPBadRequest("start the login flow first")
+            if self.multi and time.monotonic() - session.login_started > LOGIN_TIMEOUT:
+                session.clear_login()
+                raise HTTPBadRequest("the login code expired; start the login again")
             try:
                 if password is not None:
-                    me = await self.client.sign_in(password=password)
+                    me = await session.client.sign_in(password=password)
                 else:
-                    me = await self.client.sign_in(
-                        phone=self._phone, code=code, phone_code_hash=self._phone_code_hash
+                    me = await session.client.sign_in(
+                        phone=session.phone, code=code, phone_code_hash=session.phone_code_hash
                     )
             except errors.SessionPasswordNeededError:
-                self._password_pending = True
+                session.password_pending = True
                 return {"state": "password_required"}
             except errors.RPCError as exc:
                 raise HTTPBadRequest(f"Telegram login failed: {type(exc).__name__}") from None
             if me.bot:
-                await self.client.log_out()
+                await session.client.log_out()
                 raise HTTPBadRequest("a personal account is required")
-            self._authorized = True
-            self._account = self._person(me)
-            self._clear_login()
+            session.authorized = True
+            session.account = self._person(me)
+            session.clear_login()
             try:
-                self._save()
+                self._save(session)
             except BaseException:
-                self._authorized = False
-                self._account = None
-                await self.client.log_out()
+                session.authorized = False
+                session.account = None
+                await session.client.log_out()
                 raise
-            return {"state": "authorized", "account": copy.deepcopy(self._account)}
+            return {"state": "authorized", "account": copy.deepcopy(session.account)}
 
     async def get_status(self) -> dict:
         # A synchronous snapshot has no await point and needs no provider lock.
+        if self.multi and self._started and self.identity not in self._sessions:
+            return {"connected": False, "authorized": False, "account": None,
+                    "event_errors": 0, "unscoped_deletions": 0}
+        session = self.session
         return {
-            "connected": self.client.is_connected(),
-            "authorized": self._authorized,
-            "account": copy.deepcopy(self._account),
-            "event_errors": self.event_errors,
-            "unscoped_deletions": self.unscoped_deletions,
+            "connected": session.client.is_connected(),
+            "authorized": session.authorized,
+            "account": copy.deepcopy(session.account),
+            "event_errors": session.event_errors,
+            "unscoped_deletions": session.unscoped_deletions,
         }
 
     async def get_policy(self) -> dict:
@@ -426,20 +698,53 @@ class TelegramAccountApplication(McpOpenApiApplication):
                 raise HTTPBadRequest("chat grants must be read, write or admin")
         return copy.deepcopy(policy)
 
+    def _site_policy(self):
+        return self._validate_policy(self._setting("policy") or EMPTY_POLICY)
+
+    def _ceiling(self, session):
+        """The grants a member may hold: the member ceiling, else the site policy."""
+        return session.ceiling if session.ceiling is not None else self._site_policy()
+
+    def _within(self, policy, ceiling):
+        """True when policy grants nothing that ceiling does not grant."""
+        if "*" in policy["operations"]:
+            if "*" not in ceiling["operations"]:
+                return False
+        elif "*" not in ceiling["operations"] and not set(policy["operations"]) <= set(
+            ceiling["operations"]
+        ):
+            return False
+        chats, limits = policy["chats"], ceiling["chats"]
+        wildcard = limits.get("*", [])
+        for chat, grants in chats.items():
+            if chat == "*":
+                # The policy wildcard also reaches every chat that the ceiling lists
+                # and the policy does not list.
+                allowed = [wildcard] + [limits[key] for key in limits if key not in chats]
+                if any(not set(grants) <= set(limit) for limit in allowed):
+                    return False
+            elif not set(grants) <= set(limits.get(chat, wildcard)):
+                return False
+        return True
+
     async def set_policy(self, policy: dict) -> dict:
-        """Replace grants durably; trusted Python or administrator-only REST."""
+        """Replace grants durably; a member may only reduce grants under the ceiling."""
         validated = self._validate_policy(policy)
-        async with self.lock:
-            self._save(policy=validated)
-            self._policy = validated
-            return self.policy
+        session = self.session
+        if session.identity is not None and not self._within(validated, self._ceiling(session)):
+            raise HTTPForbidden("policy exceeds the grants that the administrator allows")
+        async with session.lock:
+            self._save(session, policy=validated)
+            session.policy = validated
+            return copy.deepcopy(validated)
 
     async def revoke_session(self) -> dict:
         """Log out this Telegram device and erase the stored authorization."""
-        async with self.lock:
-            if self._authorized:
+        session = self.session
+        async with session.lock:
+            if session.authorized:
                 try:
-                    if not await self.client.log_out():
+                    if not await session.client.log_out():
                         raise HTTPException(503, "Telegram logout was not confirmed")
                 except errors.UnauthorizedError:
                     pass
@@ -447,11 +752,101 @@ class TelegramAccountApplication(McpOpenApiApplication):
                     raise HTTPException(
                         502, f"Telegram logout failed: {type(exc).__name__}"
                     ) from None
-            self._authorized = False
-            self._account = None
-            self._clear_login()
-            self._save()
+            session.authorized = False
+            session.account = None
+            session.clear_login()
+            self._save(session)
             return {"authorized": False}
+
+    def _member_session(self, identity):
+        if not self.multi:
+            raise RuntimeError("member identities exist only in the multi-account mode")
+        if not self._started:
+            raise RuntimeError("account application has not started")
+        if not isinstance(identity, str) or not identity:
+            raise HTTPBadRequest("identity must be a nonempty string")
+        session = self._sessions.get(identity)
+        if session is None:
+            raise HTTPException(404, "no Telegram session for this member")
+        return session
+
+    async def get_sessions(self) -> dict:
+        """List member sessions for administrators; no message data is included."""
+        if not self.multi or not self._started:
+            raise RuntimeError("member sessions exist only in a started multi-account mode")
+        items = [{"identity": session.identity, "authorized": session.authorized,
+                  "account": copy.deepcopy(session.account), "failed": None}
+                 for session in self._sessions.values()]
+        items += [{"identity": identity, "authorized": False, "account": None, "failed": failure}
+                  for identity, failure in self._failed.items()]
+        return {"items": sorted(items, key=lambda item: item["identity"])}
+
+    async def get_member_policy(self, identity: str) -> dict:
+        session = self._member_session(identity)
+        return {"policy": copy.deepcopy(session.policy),
+                "ceiling": copy.deepcopy(self._ceiling(session))}
+
+    async def set_member_policy(self, identity: str, policy: dict) -> dict:
+        """Set the ceiling and the policy of one member; administrators only."""
+        validated = self._validate_policy(policy)
+        session = self._member_session(identity)
+        async with session.lock:
+            previous = session.ceiling
+            session.ceiling = copy.deepcopy(validated)
+            try:
+                self._save(session, policy=validated)
+            except BaseException:
+                session.ceiling = previous
+                raise
+            session.policy = validated
+        return await self.get_member_policy(identity)
+
+    async def revoke_member_session(self, identity: str) -> dict:
+        self._member_session(identity)
+        with self.member(identity):
+            return await self.revoke_session()
+
+    async def delete_member_session(self, identity: str) -> dict:
+        """Log out one member, then remove their files and their index entry.
+
+        Administrators only. A failed logout stops the deletion, so the Telegram
+        device of the member is never left authorized without a stored session.
+        A session that did not open at startup cannot log out; its files are removed.
+        """
+        if not self.multi:
+            raise RuntimeError("member identities exist only in the multi-account mode")
+        if not isinstance(identity, str) or not identity:
+            raise HTTPBadRequest("identity must be a nonempty string")
+        async with self._lifecycle:
+            if not self._started:
+                raise RuntimeError("account application has not started")
+            session = self._sessions.get(identity)
+            if session is None and identity not in self._failed:
+                raise HTTPException(404, "no Telegram session for this member")
+            if session is not None:
+                with self.member(identity):
+                    await self.revoke_session()
+                async with session.lock:
+                    await self._release(session)
+            else:
+                session = self._new_session(identity)
+            self._sessions.pop(identity, None)
+            self._failed.pop(identity, None)
+            self._save_index()
+            for path in (session.path, session.journal_path):
+                path.unlink(missing_ok=True)
+                path.with_name(path.name + ".lock").unlink(missing_ok=True)
+            return {"identity": identity, "deleted": True}
+
+    async def get_member_audit_log(self, identity: str, after_id: int = 0,
+                                   limit: int = 100) -> dict:
+        """Read every audit record of one member; administrators only."""
+        self._cursor(after_id)
+        self._limit(limit)
+        session = self._member_session(identity)
+        async with session.lock:
+            result: dict = session.journal.page_all("audit", after_id, limit)
+            return result
 
     def _allowed_chat(self, chat_id, grant):
         chats = self.policy["chats"]
@@ -488,12 +883,13 @@ class TelegramAccountApplication(McpOpenApiApplication):
 
     async def _execute(self, operation, chat_id, handler, *args, timeout=45) -> dict[str, Any]:
         self._require_permission(operation, chat_id)
-        if not self._authorized:
+        session = self.session
+        if not session.authorized:
             raise HTTPException(409, "personal Telegram account requires local login")
         try:
             async with asyncio.timeout(timeout):
                 result: dict[str, Any] = await handler(*args)
-            self._save()
+            self._save(session)
             return result
         except errors.FloodWaitError as exc:
             raise HTTPException(
@@ -502,9 +898,9 @@ class TelegramAccountApplication(McpOpenApiApplication):
                 headers=[(b"retry-after", str(exc.seconds).encode())],
             ) from None
         except errors.UnauthorizedError:
-            self._authorized = False
-            self._account = None
-            self._save()
+            session.authorized = False
+            session.account = None
+            self._save(session)
             raise HTTPException(
                 409, "Telegram session was revoked; local login is required"
             ) from None
@@ -518,31 +914,39 @@ class TelegramAccountApplication(McpOpenApiApplication):
             ) from None
 
     async def _record_event(self, event):
-        async with self.lock:
-            if (self.journal is None or not self._authorized
-                    or event.client is not self._client):
-                return
-            chat_id = event.chat_id
-            if chat_id is None:
+        session = next((item for item in self._sessions.values()
+                        if item.client is not None and item.client is event.client), None)
+        if session is None:
+            return
+        token = self.member_context.set(session.identity)
+        try:
+            async with session.lock:
+                if (session.journal is None or not session.authorized
+                        or event.client is not session.client):
+                    return
+                chat_id = event.chat_id
+                if chat_id is None:
+                    if isinstance(event, events.MessageDeleted.Event):
+                        session.unscoped_deletions += len(event.deleted_ids)
+                    return
+                if not self._allowed_chat(chat_id, "read"):
+                    return
                 if isinstance(event, events.MessageDeleted.Event):
-                    self.unscoped_deletions += len(event.deleted_ids)
-                return
-            if not self._allowed_chat(chat_id, "read"):
-                return
-            if isinstance(event, events.MessageDeleted.Event):
-                kind, ids = "message_deleted", event.deleted_ids
-            elif isinstance(event, events.MessageEdited.Event):
-                kind, ids = "message_edited", [event.message.id]
-            else:
-                kind, ids = "message_received", [event.message.id]
-            try:
-                for message_id in ids:
-                    self.journal.append("events", self.account_id, kind=kind,
-                                        chat_id=chat_id, message_id=message_id)
-            except Exception:
-                # Telethon logs callback exceptions; expose a content-free counter as well.
-                self.event_errors += 1
-                raise
+                    kind, ids = "message_deleted", event.deleted_ids
+                elif isinstance(event, events.MessageEdited.Event):
+                    kind, ids = "message_edited", [event.message.id]
+                else:
+                    kind, ids = "message_received", [event.message.id]
+                try:
+                    for message_id in ids:
+                        session.journal.append("events", self.account_id, kind=kind,
+                                               chat_id=chat_id, message_id=message_id)
+                except Exception:
+                    # Telethon logs callback exceptions; expose a content-free counter as well.
+                    session.event_errors += 1
+                    raise
+        finally:
+            self.member_context.reset(token)
 
     async def get_events(self, after_id: int = 0, limit: int = 100) -> dict:
         self._cursor(after_id)
@@ -559,7 +963,7 @@ class TelegramAccountApplication(McpOpenApiApplication):
         # Reading audit must not append records: otherwise clients can never catch up.
         async with self.lock:
             self._require_permission("get_audit_log", None)
-            if not self._authorized:
+            if not self.session.authorized:
                 raise HTTPException(409, "personal Telegram account requires local login")
             result: dict = self.journal.page("audit", self.account_id, after_id, limit,
                                      lambda item: item["chat_id"] is None

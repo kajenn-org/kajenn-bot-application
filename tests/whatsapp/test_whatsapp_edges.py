@@ -28,6 +28,7 @@ from examples.whatsapp_bot.local_config import WhatsAppLocalConfiguration
 from examples.whatsapp_bot import DemoBot
 from kajenn_bot_application.whatsapp import WhatsAppBotApplication
 from tests.telegram.support import drain
+from tests.lifecycle_support import start_application
 
 pytest_plugins = ["tests.whatsapp.support"]
 
@@ -99,14 +100,14 @@ async def test_send_only_endpoint_and_connection_configuration(wa):
     )
     invalid.server = wa.server
     with pytest.raises(ValueError, match="api_version"):
-        await invalid.on_startup()
+        await start_application(invalid)
     invalid._api_version = "v25.0"
     invalid._webhook_url = "https://example.com/invalid"
     with pytest.raises(ValueError, match="app_secret"):
-        await invalid.on_startup()
+        await start_application(invalid)
     invalid._app_secret = "secret"
     with pytest.raises(ValueError, match="verify_token"):
-        await invalid.on_startup()
+        await start_application(invalid)
 
 
 @pytest.mark.parametrize(

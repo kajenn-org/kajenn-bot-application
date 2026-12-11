@@ -23,6 +23,7 @@ import httpx
 from examples.telegram_bot import DemoBot
 from kajenn_bot_application.telegram import TelegramBotApplication
 from tests.telegram.support import drain, register, webhook
+from tests.lifecycle_support import start_application
 
 pytest_plugins = ["tests.telegram.support"]
 
@@ -100,7 +101,7 @@ async def test_first_decision_wins_updates_every_admin_and_survives_restart(setu
         client=app.client,
     )
     restored.server = server
-    await restored.on_startup()
+    await start_application(restored)
     server._by_mount["telegram"] = restored
     await submit(server, restored, 6, 42, "/echo restored")
     assert api.calls[-1][1]["text"] == "restored"
@@ -226,7 +227,7 @@ async def test_failed_edit_is_retried_without_repeating_decision_or_requester_no
     assert record["state"] == "approved"
     assert record["messages"][1]["resolution"] is None
     api.fail_edits.clear()
-    await app.on_startup()
+    await start_application(app)
     saved = await app.get_conversation("alpha", record["id"])
     assert all(m["resolution"] for m in saved["messages"])
     notices = [

@@ -47,15 +47,17 @@ search, sending, channel/group creation and membership administration through
 REST/MCP. Sessions are encrypted locally; grants default to deny. Login stays
 local and policy management is restricted to an administrator.
 
-See the [personal account guide](docs/guides/telegram-account.md). Personal account
-access and REST/MCP bot administration are included in the **0.2.0b1 beta**.
+The multi-account mode gives each authenticated member of a site their own
+session on one server, with self-service login through REST. See
+[Telegram accounts for site members](docs/guides/telegram-account-members.md).
 
-The current source version is **0.3.0b1 (beta)**, pending publication.
-It expands the personal Telegram account to **37 MCP
+See the [personal account guide](docs/guides/telegram-account.md). The current
+release is the **0.3.0b1 beta**. It gives the personal Telegram account **37 MCP
 tools**, including media, local voice transcription, reactions, contacts, polls,
 native Telegram scheduling, encrypted event replay and audit, and administrator-approved
 text requests. Install `.[transcription]` for the optional
-shared local speech engine. These additions are not yet in the PyPI release.
+shared local speech engine. See [CHANGELOG.md](CHANGELOG.md) for the changes of
+each release.
 
 ## Personal WhatsApp account prototype
 
@@ -72,16 +74,15 @@ command contracts, permission rules and history coverage limits.
 
 ## Install
 
-Python **3.11–3.14** is tested. `kajenn>=0.4.1` is installed as a dependency.
+Python **3.11–3.14** is tested. `kajenn>=0.10.1` is installed as a dependency.
 Bot versions and releases are independent from the server.
 
-Install the published 0.2.0b1 beta in a virtual environment. For the pending
-0.3.0b1 beta, install the source checkout as described below:
+Install the published 0.3.0b1 beta in a virtual environment:
 
 ```bash
 python -m venv .venv
 source .venv/bin/activate
-python -m pip install "kajenn-bot-application==0.2.0b1"
+python -m pip install "kajenn-bot-application==0.3.0b1"
 ```
 
 The beta requires an explicit version or pip's `--pre` option; an unqualified

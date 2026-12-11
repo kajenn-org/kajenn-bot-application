@@ -47,6 +47,7 @@ interchangeable.
 
    guides/telegram
    guides/telegram-account
+   guides/telegram-account-members
    guides/whatsapp
    guides/whatsapp-account-prototype
    guides/persistence

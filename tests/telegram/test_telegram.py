@@ -28,6 +28,7 @@ from kajenn_bot_application.telegram import TelegramBotApplication
 from kajenn.lifespan import FatalBootError
 from tests.storage_support import site_mounts
 from tests.telegram.support import drain, register, webhook
+from tests.lifecycle_support import announce_ready, start_application
 
 pytest_plugins = ["tests.telegram.support"]
 
@@ -70,7 +71,7 @@ async def test_duplicates_are_scoped_to_bot_and_survive_restore(setup):
         client=app.client,
     )
     restored.server = server
-    await restored.on_startup()
+    await start_application(restored)
     server._by_mount["telegram"] = restored
     assert restored.get_bot("alpha").config("settings.greeting") == "Hello"
     assert (await webhook(server, restored)).status_code == 200
@@ -116,7 +117,7 @@ async def test_failed_webhook_leaves_registration_retryable_on_startup(setup):
     with pytest.raises(RuntimeError, match="setWebhook"):
         await register(app)
     api.fail_webhook = False
-    await app.on_startup()
+    await start_application(app)
     assert app.get_bot("alpha").code == "alpha"
 
 
@@ -133,7 +134,7 @@ async def test_task_waits_for_restoration_before_resolving_bot(setup):
     task = asyncio.create_task(restored.deliver_update("alpha", "hello", "", 42))
     await asyncio.sleep(0)
     assert not task.done()
-    await restored.on_startup()
+    await start_application(restored)
     await asyncio.wait_for(task, timeout=1)
     assert api.calls[-1][0] == "sendMessage"
 
@@ -144,6 +145,7 @@ async def test_example_registry_encrypts_credentials_and_has_no_http_surface(tmp
         storage=site_mounts(tmp_path),
         storage_key=Fernet.generate_key().decode(),
     )
+    await announce_ready(server)
     registry = server.applications["registry"]
     record = {"code": "alpha", "token": "123:never_plaintext"}
     registry.bots(operation="save", application="telegram", record=record)
@@ -169,7 +171,7 @@ async def test_boot_error_preserves_registry_cause(setup):
     server, app, api = setup
     server.applications["registry"].fail = True
     with pytest.raises(FatalBootError) as caught:
-        await app.on_startup()
+        await start_application(app)
     assert isinstance(caught.value.__cause__, RuntimeError)
     assert str(caught.value.__cause__) == "registry unavailable"
 
@@ -202,7 +204,7 @@ async def test_dedup_survives_spool_purge_and_application_restart(setup):
         client=app.client,
     )
     restored.server = server
-    await restored.on_startup()
+    await start_application(restored)
     server._by_mount["telegram"] = restored
     assert (await webhook(server, restored)).status_code == 200
     assert server.tasks.spool.list_pending() == []
@@ -224,7 +226,7 @@ async def test_receipts_expire_without_extending_retention_on_duplicate(setup, m
     await webhook(server, app)
     assert registry.receipts["telegram"][task_id] == expires_at
     monkeypatch.setattr("kajenn_bot_application.bot.time.time", lambda: expires_at)
-    await app.on_startup()
+    await start_application(app)
     assert registry.receipts["telegram"] == {}
     assert (await webhook(server, app)).status_code == 200
     assert len(server.tasks.spool.list_pending()) == 1
