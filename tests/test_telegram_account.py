@@ -1520,3 +1520,54 @@ async def test_live_callback_failure_isolated_and_self_unsubscribe(account):
     assert list(app.session.listeners) == [other["id"]]
     assert [(await asyncio.wait_for(healthy.get(), 2))["message_id"] for _ in range(2)] == [1, 2]
     await app.unsubscribe_events(other["id"])
+
+
+async def test_live_missing_dialog_or_entity(account):
+    app, _, _ = account
+    await app.set_policy({"operations": ["get_dialog"], "chats": {str(CHAT): ["read"]}})
+    result = SimpleNamespace(dialogs=[], users=[], chats=[], messages=[])
+    with patch.object(FakeTelegram, "__call__", new=AsyncMock(return_value=result)):
+        assert await app.get_dialog(CHAT) == {"item": None}
+        result.dialogs.append(types.Dialog(
+            types.PeerChannel(100), 5, 0, 0, 1, 0, 0, 0, types.PeerNotifySettings()
+        ))
+        assert await app.get_dialog(CHAT) == {"item": None}
+
+
+async def test_live_message_route_and_invalid_options(account):
+    app, http, _ = account
+    await app.set_policy({"operations": ["*"], "chats": {str(CHAT): ["read"]}})
+    message = app.client.messages[0]
+    message.media = types.MessageMediaDocument()
+    message.voice = True
+    response = await http.post("/personal/_account/get_message",
+                               json={"chat_id": CHAT, "message_id": message.id},
+                               headers={"Authorization": "Bearer operator"})
+    assert response.status_code == 200
+    assert response.json()["item"]["media_kind"] == "voice"
+    with pytest.raises(HTTPBadRequest):
+        await app.get_chats(summary="false")
+    with pytest.raises(TypeError):
+        await app.subscribe_events(None)
+    await app.revoke_session()
+    with pytest.raises(HTTPException, match="requires local login"):
+        await app.subscribe_events(AsyncMock())
+    assert not app.session.listeners
+
+
+async def test_live_failed_journal_requests_resync_and_detaches_broken_listener(account):
+    app, _, _ = account
+    await app.set_policy({"operations": ["get_events"], "chats": {str(CHAT): ["read"]}})
+    callback = AsyncMock(side_effect=RuntimeError("cannot resync"))
+    sub = await app.subscribe_events(callback)
+    worker = app.session.listeners[sub["id"]].task
+    peer = types.PeerChannel(100)
+    await emit_live(app, events.MessageRead.Event(peer, 1, out=True))
+    await emit_live(app, events.MessageRead.Event(peer, 1, contents=True))
+    with patch.object(app.journal.store, "save", side_effect=OSError("disk unavailable")):
+        with pytest.raises(OSError):
+            await emit_live(app, events.MessageDeleted.Event([1], peer=peer))
+    await asyncio.wait_for(worker, 2)
+    callback.assert_awaited_once_with({"kind": "resync_required"})
+    assert not app.session.listeners
+    assert not (await app.get_events(sub["after_id"]))["items"]
