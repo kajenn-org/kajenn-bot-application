@@ -424,3 +424,31 @@ async def test_example_grammar_configures_the_multi_account_mode(tmp_path, monke
                     "get_contacts", "request_message"]
         finally:
             await app.on_shutdown()
+
+
+async def test_live_isolation(site):
+    import asyncio
+    from telethon import events, types
+
+    app, http, _ = site
+    queues = {}
+    subscriptions = {}
+    for name in ("alice", "bob"):
+        await Member(http, name).login()
+        await app.set_member_policy(name, {"operations": ["get_events"], "chats": {"*": ["read"]}})
+        with app.member(name):
+            queues[name] = asyncio.Queue()
+            subscriptions[name] = await app.subscribe_events(queues[name].put)
+    with app.member("alice"):
+        await app.unsubscribe_events(subscriptions["bob"]["id"])
+        event = events.MessageDeleted.Event([1], peer=types.PeerChannel(100))
+        event._client = app.client
+    with app.member("bob"):
+        await app._record_event(event)
+        assert not (await app.get_events())["items"]
+        assert subscriptions["bob"]["id"] in app.session.listeners
+    assert (await asyncio.wait_for(queues["alice"].get(), 2))["message_id"] == 1
+    assert queues["bob"].empty()
+    for name in queues:
+        with app.member(name):
+            await app.unsubscribe_events(subscriptions[name]["id"])

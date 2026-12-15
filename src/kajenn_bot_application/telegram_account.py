@@ -70,6 +70,7 @@ from .transcription import _LocalTranscriber
 from .account_store import _AccountStore, _index_store, _member_store
 from .account_journal import _AccountJournal
 from .account_session import _AccountSession
+from .account_events import _Listener
 from .account_routes import (
     _AccountOperations,
     _AccountAdministration,
@@ -105,6 +106,8 @@ ACCOUNT_OPERATIONS = {
 
     "get_chats": "read",
     "get_messages": "read",
+    "get_message": "read",
+    "get_dialog": "read",
     "get_members": "read",
     "send_text": "write",
     "send_document": "write",
@@ -473,6 +476,7 @@ class TelegramAccountApplication(RoutedApplication):
                 session.journal.close()
                 session.journal = None
             session.client = None
+            session.stop_listeners()
             session.authorized = False
             session.account = None
             if session.store is not None:
@@ -526,6 +530,7 @@ class TelegramAccountApplication(RoutedApplication):
         client.add_event_handler(self._record_event, events.NewMessage())
         client.add_event_handler(self._record_event, events.MessageEdited())
         client.add_event_handler(self._record_event, events.MessageDeleted())
+        client.add_event_handler(self._record_event, events.MessageRead(inbox=True))
         return client
 
     def _save(self, session, policy=None):
@@ -736,6 +741,8 @@ class TelegramAccountApplication(RoutedApplication):
         async with session.lock:
             self._save(session, policy=validated)
             session.policy = validated
+            if not {"*", "get_events"}.intersection(validated["operations"]):
+                session.stop_listeners()
             return copy.deepcopy(validated)
 
     async def revoke_session(self) -> dict:
@@ -752,6 +759,7 @@ class TelegramAccountApplication(RoutedApplication):
                     raise HTTPException(
                         502, f"Telegram logout failed: {type(exc).__name__}"
                     ) from None
+            session.stop_listeners()
             session.authorized = False
             session.account = None
             session.clear_login()
@@ -799,6 +807,8 @@ class TelegramAccountApplication(RoutedApplication):
                 session.ceiling = previous
                 raise
             session.policy = validated
+            if not {"*", "get_events"}.intersection(validated["operations"]):
+                session.stop_listeners()
         return await self.get_member_policy(identity)
 
     async def revoke_member_session(self, identity: str) -> dict:
@@ -898,6 +908,7 @@ class TelegramAccountApplication(RoutedApplication):
                 headers=[(b"retry-after", str(exc.seconds).encode())],
             ) from None
         except errors.UnauthorizedError:
+            session.stop_listeners()
             session.authorized = False
             session.account = None
             self._save(session)
@@ -912,6 +923,42 @@ class TelegramAccountApplication(RoutedApplication):
             raise HTTPException(
                 503, "Telegram operation outcome is uncertain; inspect before retrying"
             ) from None
+
+    async def subscribe_events(self, callback, *, capacity=100):
+        """Install an async callback and capture the journal boundary atomically."""
+        self._limit(capacity, maximum=1000)
+        if not callable(callback):
+            raise TypeError("expected an async callback")
+        session = self.session
+        async with session.lock:
+            self._require_permission("get_events", None)
+            if not session.authorized:
+                raise HTTPException(409, "personal Telegram account requires local login")
+            listener = _Listener(self, session, callback, capacity)
+            return {"id": listener.id, "after_id": session.journal.cursor}
+
+    async def unsubscribe_events(self, identifier):
+        """Detach this member's listener, including from inside its own callback."""
+        listener = self.session.listeners.pop(identifier, None)
+        if listener and listener.task is not asyncio.current_task():
+            listener.task.cancel()
+            await asyncio.gather(listener.task, return_exceptions=True)
+
+    def _append_event(self, kind, chat_id, message_id):
+        # Called under the session lock. Workers cross the lock before delivery.
+        session = self.session
+        if not self._allowed_chat(chat_id, "read"):
+            return
+        try:
+            record = session.journal.append("events", self.account_id, kind=kind,
+                                            chat_id=chat_id, message_id=message_id)
+        except Exception:
+            session.event_errors += 1
+            for listener in session.listeners.values():
+                listener.resync()
+            raise
+        for listener in session.listeners.values():
+            listener.offer(record)
 
     async def _record_event(self, event):
         session = next((item for item in self._sessions.values()
@@ -929,22 +976,18 @@ class TelegramAccountApplication(RoutedApplication):
                     if isinstance(event, events.MessageDeleted.Event):
                         session.unscoped_deletions += len(event.deleted_ids)
                     return
-                if not self._allowed_chat(chat_id, "read"):
-                    return
-                if isinstance(event, events.MessageDeleted.Event):
+                if isinstance(event, events.MessageRead.Event):
+                    if event.outbox or event.contents:
+                        return
+                    kind, ids = "read_changed", [event.max_id]
+                elif isinstance(event, events.MessageDeleted.Event):
                     kind, ids = "message_deleted", event.deleted_ids
                 elif isinstance(event, events.MessageEdited.Event):
                     kind, ids = "message_edited", [event.message.id]
                 else:
                     kind, ids = "message_received", [event.message.id]
-                try:
-                    for message_id in ids:
-                        session.journal.append("events", self.account_id, kind=kind,
-                                               chat_id=chat_id, message_id=message_id)
-                except Exception:
-                    # Telethon logs callback exceptions; expose a content-free counter as well.
-                    session.event_errors += 1
-                    raise
+                for message_id in ids:
+                    self._append_event(kind, chat_id, message_id)
         finally:
             self.member_context.reset(token)
 
@@ -1050,8 +1093,20 @@ class TelegramAccountApplication(RoutedApplication):
             "bot": bool(person.bot),
         }
 
+    @staticmethod
+    def _media_kind(message):
+        media = message.media
+        if media is None:
+            return None
+        for kind in ("voice", "video_note", "sticker", "gif", "audio", "video", "photo", "document"):
+            if getattr(message, kind, None):
+                return kind
+        return type(media).__name__.removeprefix("MessageMedia").lower() or "media"
+
     def _message(self, message):
-        return {
+        sender = getattr(message, "sender", None)
+        edited = getattr(message, "edit_date", None)
+        item = {
             "id": message.id,
             "chat_id": message.chat_id,
             "sender_id": message.sender_id,
@@ -1061,13 +1116,69 @@ class TelegramAccountApplication(RoutedApplication):
             "has_media": message.media is not None,
         }
 
-    async def get_chats(self, limit: int = 100, offset: int = 0) -> dict:
+        details = {
+            "sender_name": utils.get_display_name(sender) if sender else None,
+            "reply_to_id": getattr(message, "reply_to_msg_id", None),
+            "edit_date": edited.isoformat() if edited else None,
+            "media_kind": self._media_kind(message),
+        }
+        item.update({key: value for key, value in details.items() if value is not None})
+        return item
+
+    def _summary(self, unread_count, message):
+        latest = None
+        if message is not None and not isinstance(message, types.MessageEmpty):
+            kind = self._media_kind(message)
+            preview = " ".join((message.raw_text or "").split())[:160]
+            latest = {
+                "id": message.id, "date": message.date.isoformat(),
+                "outgoing": bool(message.out), "media_kind": kind,
+                "preview": preview or (f"[{kind}]" if kind else ""),
+            }
+        return {"unread_count": unread_count, "latest": latest}
+
+    async def get_dialog(self, chat_id: int) -> dict:
+        return await self._run("get_dialog", chat_id, self._get_dialog, chat_id)
+
+    async def _get_dialog(self, chat_id):
+        peer = types.InputDialogPeer(await self._entity(chat_id))
+        result = await self.client(functions.messages.GetPeerDialogsRequest([peer]))
+        dialog = next((d for d in result.dialogs if isinstance(d, types.Dialog)
+                       and utils.get_peer_id(d.peer) == chat_id), None)
+        if dialog is None:
+            return {"item": None}
+        entity = next((e for e in [*result.users, *result.chats]
+                       if utils.get_peer_id(e) == chat_id), None)
+        if entity is None:
+            return {"item": None}
+        message = next((m for m in result.messages if m.id == dialog.top_message
+                        and not isinstance(m, types.MessageEmpty)
+                        and utils.get_peer_id(m.peer_id) == chat_id), None)
+        kind = ("user" if isinstance(entity, types.User) else "group"
+                if isinstance(entity, (types.Chat, types.ChatForbidden))
+                or getattr(entity, "megagroup", False) else "channel")
+        return {"item": {"id": chat_id, "name": utils.get_display_name(entity), "kind": kind,
+                         **self._summary(dialog.unread_count, message)}}
+
+    async def get_message(self, chat_id: int, message_id: int) -> dict:
+        self._message_id(message_id)
+        return await self._run("get_message", chat_id, self._get_message, chat_id, message_id)
+
+    async def _get_message(self, chat_id, message_id):
+        message = await self._lookup_message(chat_id, message_id)
+        return {"item": self._message(message) if message is not None else None}
+
+    async def get_chats(self, limit: int = 100, offset: int = 0, summary: bool = False) -> dict:
         """List readable dialogs with numeric IDs; names are display/search data only."""
         self._limit(limit)
         self._offset(offset)
-        return await self._run("get_chats", None, self._get_chats, limit, offset)
+        if not isinstance(summary, bool):
+            raise HTTPBadRequest("summary must be boolean")
+        return await self._run("get_chats", None, self._get_chats, limit, offset, summary)
 
-    async def _get_chats(self, limit, offset):
+    async def _get_chats(self, limit, offset, summary):
+        if summary:
+            self._require_permission("get_messages", None)
         items = []
         count = 0
         more = False
@@ -1090,6 +1201,8 @@ class TelegramAccountApplication(RoutedApplication):
                         else "channel",
                     }
                 )
+                if summary:
+                    items[-1].update(self._summary(dialog.unread_count, dialog.message))
         return {"items": items, "next_offset": offset + limit if more else None}
 
     async def get_messages(
@@ -1410,6 +1523,7 @@ class TelegramAccountApplication(RoutedApplication):
     async def _extra_mark_read(self, chat_id: int, message_id: int):
         await self._selected_message(chat_id, message_id)
         await self.client.send_read_acknowledge(await self._entity(chat_id), max_id=message_id)
+        self._append_event("read_changed", chat_id, message_id)
         return {"status": "returned"}
 
     async def archive_chat(self, chat_id: int, archived: bool = True) -> dict:
@@ -1580,11 +1694,19 @@ class TelegramAccountApplication(RoutedApplication):
         if type(value) is not int or not 0 < value <= 2147483647:
             raise HTTPBadRequest("message_id must be a positive integer")
 
-    async def _selected_message(self, chat_id, message_id):
+    async def _lookup_message(self, chat_id, message_id):
         messages = await self.client.get_messages(await self._entity(chat_id), ids=[message_id])
-        if not messages or messages[0] is None or messages[0].chat_id != chat_id:
+        message = messages[0] if messages else None
+        if (message is None or isinstance(message, types.MessageEmpty)
+                or message.id != message_id or message.chat_id != chat_id):
+            return None
+        return message
+
+    async def _selected_message(self, chat_id, message_id):
+        message = await self._lookup_message(chat_id, message_id)
+        if message is None:
             raise HTTPBadRequest("Message not found in the selected chat")
-        return messages[0]
+        return message
 
     async def _media_bytes(self, message):
         limit = 5 * 1024 * 1024

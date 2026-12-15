@@ -6,6 +6,12 @@ follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- Personal Telegram accounts support optional dialog previews and unread counts,
+  individual dialog and message lookups, and in-process subscriptions backed by
+  event replay. Read updates are recorded as `read_changed` (#23).
+
 ## [0.3.0b1] — 2026-12-11
 
 ### Changed

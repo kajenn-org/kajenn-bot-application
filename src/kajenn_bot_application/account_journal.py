@@ -52,6 +52,10 @@ class _AccountJournal:
         self.store.save(state)
         self.state = state
 
+    @property
+    def cursor(self):
+        return self.state["sequence"]
+
     def append(self, collection, account_id, **values):
         state = copy.deepcopy(self.state)
         state["sequence"] += 1
@@ -62,6 +66,7 @@ class _AccountJournal:
             state["floors"][collection] = removed[-1]["id"]
         state[collection] = state[collection][-self.retention :]
         self.commit(state)
+        return record.copy()
 
     def page(self, collection, account_id, after_id, limit, allowed) -> dict:
         return self.select(collection, after_id, limit,
