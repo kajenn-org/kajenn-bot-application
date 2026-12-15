@@ -101,6 +101,8 @@ class FakeTelegram:
             yield SimpleNamespace(
                 id=code,
                 name=name,
+                unread_count=2 if code == CHAT else 0,
+                message=self.messages[0] if code == CHAT else None,
                 is_group=True,
                 is_channel=True,
                 is_user=False,

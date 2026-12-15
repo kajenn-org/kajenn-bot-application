@@ -16,6 +16,10 @@
 
 import asyncio
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .account_events import _Listener
 
 
 class _AccountSession:
@@ -43,12 +47,19 @@ class _AccountSession:
         self.password_pending = False
         self.login_started = None
         self.login_requests = []
+        self.listeners: dict[str, _Listener] = {}
         self.event_errors = 0
         self.unscoped_deletions = 0
 
     @property
     def journal_path(self) -> Path:
         return self.path.with_name(self.path.name + ".journal.enc")
+
+    def stop_listeners(self):
+        for listener in self.listeners.values():
+            if listener.task is not asyncio.current_task():
+                listener.task.cancel()
+        self.listeners.clear()
 
     def clear_login(self):
         self.phone = self.phone_code_hash = None

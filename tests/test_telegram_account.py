@@ -1091,7 +1091,7 @@ async def test_events_receive_edit_delete_filter_and_replay_after_restart(accoun
     calls = AccountCalls(http)
     await calls.policy({"operations": ["*"], "chats": {"*": ["read", "write"]}})
     assert app.client.settings["receive_updates"] is True
-    assert len(app.client.handlers) == 3
+    assert len(app.client.handlers) == 4
     for chat_id in (OTHER, CHAT):
         message = types.Message(id=12, peer_id=utils.resolve_id(chat_id)[1](
             utils.resolve_id(chat_id)[0]), message="not journalled", date=datetime.now(timezone.utc))
@@ -1313,3 +1313,210 @@ async def test_read_and_archive_use_selected_chat_and_message(account):
     await app.archive_chat(CHAT, False)
     assert utils.get_peer_id(app.client.edit_folder.call_args.args[0]) == CHAT
     assert app.client.edit_folder.call_args.kwargs == {"folder": 0}
+
+
+async def test_live_inbox_and_lookup(account):
+    app, http, _ = account
+    await app.set_policy({"operations": ["get_chats"], "chats": {"*": ["read"]}})
+    assert "latest" not in (await app.get_chats())["items"][0]
+    with pytest.raises(HTTPForbidden):
+        await app.get_chats(summary=True)
+    with pytest.raises(HTTPForbidden):
+        await app.get_message(CHAT, 5)
+    with pytest.raises(HTTPForbidden):
+        await app.subscribe_events(AsyncMock())
+    await app.set_policy({"operations": ["*"], "chats": {"*": ["read"]}})
+    message = app.client.messages[0]
+    message.sender = types.User(id=7, first_name="Ada")
+    message.edit_date = message.date
+    message.reply_to_msg_id = 4
+    message.raw_text = "x" * 200
+    app.client.send_read_acknowledge = AsyncMock()
+    result = await AccountCalls(http).mcp("tools/call", {
+        "name": "_account.get_chats", "arguments": {"summary": True}})
+    first, empty = result["result"]["structuredContent"]["items"]
+    assert first["latest"]["preview"] == "x" * 160 and first["unread_count"] == 2
+    assert empty["latest"] is None and empty["unread_count"] == 0
+    message.raw_text = ""
+    message.media = types.MessageMediaPhoto()
+    assert (await app.get_chats(summary=True))["items"][0]["latest"]["preview"] == "[photo]"
+    assert not any(c[0] in ("history", "get_messages") for c in app.client.calls)
+    item = (await app.get_message(CHAT, 5))["item"]
+    assert item == (await app.get_messages(CHAT))["items"][0]
+    assert item["sender_name"] == "Ada" and item["reply_to_id"] == 4
+    assert item["edit_date"] == message.date.isoformat() and item["media_kind"] == "photo"
+    assert (await app.get_message(OTHER, 5))["item"] is None
+    assert (await app.get_message(CHAT, 99))["item"] is None
+    app.client.send_read_acknowledge.assert_not_awaited()
+
+
+async def test_live_targeted_dialog(account):
+    app, http, _ = account
+    await app.set_policy({"operations": ["get_dialog"], "chats": {str(CHAT): ["read"]}})
+    peer = types.PeerChannel(100)
+    dialog = types.Dialog(peer, 5, 0, 0, 3, 0, 0, 0, types.PeerNotifySettings())
+    channel = types.Channel(id=100, title="Team", photo=types.ChatPhotoEmpty(),
+                            date=datetime.now(timezone.utc), megagroup=True)
+    msg = types.Message(id=5, peer_id=peer, date=channel.date, message="hello")
+    result = SimpleNamespace(dialogs=[dialog], chats=[channel], users=[], messages=[msg])
+    with patch.object(FakeTelegram, "__call__", new=AsyncMock(return_value=result)) as rpc:
+        response = await http.post("/personal/_account/get_dialog", json={"chat_id": CHAT},
+                                   headers={"Authorization": "Bearer operator"})
+        item = response.json()["item"]
+        assert item["latest"]["preview"] == "hello" and item["unread_count"] == 3
+        assert item["kind"] == "group" and item["name"] == "Team"
+        assert isinstance(rpc.call_args.args[0], functions.messages.GetPeerDialogsRequest)
+        with pytest.raises(HTTPForbidden):
+            await app.get_dialog(OTHER)
+        rpc.assert_awaited_once()
+
+
+async def emit_live(app, event):
+    event._client = app.client
+    await app._record_event(event)
+
+
+async def test_live_refresh_replay_and_reads(account):
+    app, _, _ = account
+    await app.set_policy({"operations": ["*"], "chats": {"*": ["read", "write"]}})
+    delivered = asyncio.Queue()
+    rows = {}
+
+    async def consume(event):
+        assert not app.lock.locked()
+        key = event["chat_id"], event["message_id"]
+        if event["kind"] == "message_deleted":
+            rows.pop(key, None)
+        elif event["kind"] != "read_changed":
+            rows[key] = (await app.get_message(*key))["item"]
+        delivered.put_nowait(event)
+
+    sub = await app.subscribe_events(consume)
+    peer = types.PeerChannel(100)
+    msg = types.Message(id=5, peer_id=peer, date=datetime.now(timezone.utc), message="secret")
+    for cls in (events.NewMessage, events.MessageEdited):
+        await emit_live(app, cls.Event(msg))
+    await emit_live(app, events.MessageDeleted.Event([5], peer=types.PeerUser(8)))
+    await emit_live(app, events.MessageDeleted.Event([5], peer=None))
+    app.client.send_read_acknowledge = AsyncMock()
+    await app.mark_read(CHAT, 5)
+    await emit_live(app, events.MessageRead.Event(peer, 5))
+    async with asyncio.timeout(3):
+        live = [await delivered.get() for _ in range(5)]
+    assert list(rows) == [(CHAT, 5)] and rows[CHAT, 5]["id"] == 5
+    assert [e["kind"] for e in live] == [
+        "message_received", "message_edited", "message_deleted", "read_changed", "read_changed"]
+    assert (await app.get_events(sub["after_id"]))["items"] == live
+    assert "secret" not in json.dumps(live)
+    await app.unsubscribe_events(sub["id"])
+    assert not app.session.listeners
+    await emit_live(app, events.MessageDeleted.Event([5], peer=peer))
+    assert delivered.empty()
+    for event in (await app.get_events(live[-1]["id"]))["items"]:
+        await consume(event)
+        await consume(event)
+    assert not rows
+
+
+async def test_live_overflow_revocation_and_logout(account):
+    app, _, _ = account
+    await app.set_policy({"operations": ["*"], "chats": {"*": ["read"]}})
+    delivered = asyncio.Queue()
+    gate = asyncio.Event()
+
+    async def slow(event):
+        delivered.put_nowait(event)
+        await gate.wait()
+
+    sub = await app.subscribe_events(slow, capacity=1)
+    peer = types.PeerChannel(100)
+    for i in range(3):
+        await emit_live(app, events.MessageDeleted.Event([i + 1], peer=peer))
+        if not i:
+            assert (await asyncio.wait_for(delivered.get(), 2))["message_id"] == 1
+    gate.set()
+    assert await asyncio.wait_for(delivered.get(), 2) == {"kind": "resync_required"}
+    assert len((await app.get_events(sub["after_id"]))["items"]) == 3
+    await emit_live(app, events.MessageDeleted.Event([4], peer=peer))
+    await app.set_policy({"operations": ["*"], "chats": {}})
+    await asyncio.sleep(0)
+    assert delivered.empty()
+    with pytest.raises(HTTPForbidden):
+        await app.get_message(CHAT, 4)
+    await app.set_policy({"operations": [], "chats": {}})
+    assert not app.session.listeners
+    await app.set_policy({"operations": ["get_events"], "chats": {"*": ["read"]}})
+    await app.subscribe_events(slow)
+    await app.revoke_session()
+    assert not app.session.listeners
+
+
+async def test_live_inbox_example(account):
+    from examples.telegram_account.inbox import watch
+
+    app, _, _ = account
+    await app.set_policy({"operations": ["*"], "chats": {"*": ["read", "write"]}})
+    page = SimpleNamespace()
+    peer = types.PeerChannel(100)
+    dialog = types.Dialog(peer, 5, 0, 0, 1, 0, 0, 0, types.PeerNotifySettings())
+    channel = types.Channel(id=100, title="Team", photo=types.ChatPhotoEmpty(),
+                            date=datetime.now(timezone.utc), megagroup=True)
+    msg = types.Message(id=5, peer_id=peer, date=channel.date, message="hello")
+    result = SimpleNamespace(dialogs=[dialog], chats=[channel], users=[], messages=[msg])
+    app.client.send_read_acknowledge = AsyncMock()
+
+    async def until(predicate):
+        async with asyncio.timeout(2):
+            while not predicate():
+                await asyncio.sleep(0)
+
+    with patch.object(FakeTelegram, "__call__", new=AsyncMock(return_value=result)):
+        task = asyncio.create_task(watch(app, page, CHAT))
+        try:
+            await until(lambda: hasattr(page, "cursor"))
+            assert page.dialogs[CHAT]["unread_count"] == 2
+            await app.mark_read(CHAT, 4)
+            await until(lambda: page.dialogs[CHAT]["unread_count"] == 1)
+            dialog.unread_count = 0
+            await emit_live(app, events.MessageRead.Event(peer, 5))
+            await until(lambda: page.dialogs[CHAT]["unread_count"] == 0)
+            msg.id = dialog.top_message = 6
+            dialog.unread_count = 1
+            app.client.messages.insert(0, app.client.message(6, out=False))
+            await emit_live(app, events.NewMessage.Event(msg))
+            await until(lambda: (CHAT, 6) in page.rows)
+            assert page.dialogs[CHAT]["latest"]["id"] == 6
+            assert page.dialogs[CHAT]["unread_count"] == 1
+            app.client.messages[0].raw_text = "edited"
+            await emit_live(app, events.MessageEdited.Event(msg))
+            await until(lambda: page.rows[CHAT, 6]["text"] == "edited")
+            assert len(page.rows) == 6
+            await emit_live(app, events.MessageDeleted.Event([6], peer=peer))
+            await until(lambda: (CHAT, 6) not in page.rows)
+        finally:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        assert not app.session.listeners
+
+
+async def test_live_callback_failure_isolated_and_self_unsubscribe(account):
+    app, _, _ = account
+    await app.set_policy({"operations": ["get_events"], "chats": {"*": ["read"]}})
+    healthy = asyncio.Queue()
+    recovered = asyncio.Event()
+
+    async def failing(event):
+        if event["kind"] != "resync_required":
+            raise RuntimeError("consumer offline")
+        await app.unsubscribe_events(sub["id"])
+        recovered.set()
+
+    sub = await app.subscribe_events(failing)
+    other = await app.subscribe_events(healthy.put)
+    await emit_live(app, events.MessageDeleted.Event([1, 2], peer=types.PeerChannel(100)))
+    await asyncio.wait_for(recovered.wait(), 2)
+    assert app.event_errors == 1
+    assert list(app.session.listeners) == [other["id"]]
+    assert [(await asyncio.wait_for(healthy.get(), 2))["message_id"] for _ in range(2)] == [1, 2]
+    await app.unsubscribe_events(other["id"])

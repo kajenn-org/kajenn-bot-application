@@ -36,9 +36,19 @@ class _AccountOperations(_AccountExtraRoutes):
         return await self.application.get_status()
 
     @route(channel_channels="mcp,api", auth_rule="telegram_account", openapi_method="post")
-    async def get_chats(self, limit: int = 100, offset: int = 0) -> dict:
-        """List readable dialogs with numeric IDs; names are display/search data only."""
-        return await self.application.get_chats(limit=limit, offset=offset)
+    async def get_chats(self, limit: int = 100, offset: int = 0, summary: bool = False) -> dict:
+        """List readable dialogs with numeric IDs; summary includes latest preview and unread count."""
+        return await self.application.get_chats(limit=limit, offset=offset, summary=summary)
+
+    @route(channel_channels="mcp,api", auth_rule="telegram_account", openapi_method="post")
+    async def get_dialog(self, chat_id: int) -> dict:
+        """Refresh one dialog summary."""
+        return await self.application.get_dialog(chat_id)
+
+    @route(channel_channels="mcp,api", auth_rule="telegram_account", openapi_method="post")
+    async def get_message(self, chat_id: int, message_id: int) -> dict:
+        """Read one message or return a null item if absent."""
+        return await self.application.get_message(chat_id, message_id)
 
     @route(channel_channels="mcp,api", auth_rule="telegram_account", openapi_method="post")
     async def get_messages(

@@ -193,7 +193,9 @@ message nor a tool argument can claim the administrator role.
 
 | Operation | Chat grant | Behavior |
 |---|---|---|
-| `get_chats(limit=100, offset=0)` | `read` on each returned chat | List permitted dialogs with IDs and names |
+| `get_chats(limit=100, offset=0, summary=False)` | `read` on each returned chat | List dialogs. Summaries also require the `get_messages` operation |
+| `get_dialog(chat_id)` | `read` | Refresh one dialog, including its preview |
+| `get_message(chat_id, message_id)` | `read` | Fetch one history item |
 | `get_messages(chat_id, ...)` | `read` | History and text search, newest first |
 | `get_members(chat_id, limit=100, offset=0)` | `read` | Permitted member metadata, without phone numbers |
 | `send_text(chat_id, text, reply_to=None)` | `write` | Plain text, up to 4096 UTF-16 code units |
@@ -420,6 +422,55 @@ ignored rather than attributed to a guessed chat; `get_status` reports
 Both diagnostic counters reset when the application object is recreated. See
 [Telethon deletion events](https://docs.telethon.dev/en/stable/modules/events.html#telethon.events.messagedeleted.MessageDeleted)
 for provider coverage limitations.
+
+### Interactive clients
+
+Grant each operation by name. With `summary=True`, every dialog gains
+`unread_count` and `latest` (null for an empty conversation). The latter includes
+`id`, `date`, `outgoing`, `media_kind` and a single-line `preview` up to 160
+characters, with a media label for an empty caption. Pagination still counts
+provider rows before filtering. The list uses dialog metadata without fetching
+each history. Both point lookups return an `item` envelope, null if absent
+(including deleted messages or an ID belonging to another chat). Denied requests
+fail before lookup. History and message lookup include optional `sender_name`,
+`reply_to_id`, `edit_date` and `media_kind` when available locally.
+
+Opening history leaves badges unchanged. Explicitly call `mark_read` (write)
+when appropriate. Local acknowledgements and inbound read updates from other
+devices produce `read_changed` with the read boundary in `message_id`. Refresh
+the dialog for its authoritative count. Never decrement on each notification.
+
+Python clients can subscribe within the same process and member context.
+Subscription requires `get_events`; delivery rechecks this grant and chat
+`read`. Logout, loss of the operation grant and shutdown detach listeners.
+Clear cached data and reload under new permissions when policy or account
+changes. REST and MCP continue to use replay.
+
+This example keeps one page of dialogs and one open chat. Cancel the task on
+page close. The callback waits until the snapshot and any catch-up are complete.
+`page` is an application-owned view with dictionaries and a saved cursor scoped
+to one account and open chat.
+
+```{literalinclude} ../../examples/telegram_account/inbox.py
+:language: python
+:start-at: import asyncio
+```
+
+On normal return, run `watch` again for a fresh snapshot. Each listener has a
+bounded queue (`capacity=100`, range 1–1000). Overflow replaces queued updates
+with `resync_required`. A failed or timed-out callback (30 seconds) also requests
+resync. Failure to handle that signal detaches the listener. Keep callbacks short.
+
+To resume a valid cached view, subscribe first and buffer live delivery. Instead
+of fetching the snapshot, call `get_events(after_id=page.cursor)` until
+`has_more` is false, applying rows in order with the same refresh logic before
+releasing the live queue (move the ready wait into a live-only wrapper).
+Persist the cursor only with successfully applied state. IDs may have gaps due
+to audit entries or permissions. Ignore already applied IDs and upsert by chat
+and message ID, including the result of `send_text` and its outgoing echo.
+For `retention_gap`, a reset journal, overflow or a provider disconnect, discard
+the stale cache and use a new subscription and snapshot. A journal only covers
+events observed locally.
 
 ### Approval contract
 
